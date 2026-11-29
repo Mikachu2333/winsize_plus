@@ -7,6 +7,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -71,29 +72,74 @@ fn ordinary(token: HANDLE) -> io::Result<bool> {
     }
 }
 
-fn normal_token() -> io::Result<OwnedHandle> {
-    let current = token(unsafe { GetCurrentProcess() })?;
-    if ordinary(current.as_raw_handle())? {
-        return Ok(current);
-    }
-    // The desktop owner can differ from the administrator who supplied UAC credentials.
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if !process.is_null() {
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        if let Ok(shell) = token(process.as_raw_handle())
-            && ordinary(shell.as_raw_handle())?
+fn can_impersonate(token: HANDLE) -> io::Result<bool> {
+    let mut kind = 0;
+    let mut length = 0;
+    // SAFETY: token is live and the outputs have the Win32 types and sizes requested.
+    unsafe {
+        if GetTokenInformation(
+            token,
+            TokenType,
+            (&mut kind as *mut TOKEN_TYPE).cast(),
+            size_of::<TOKEN_TYPE>() as u32,
+            &mut length,
+        ) == 0
         {
-            return Ok(shell);
+            return Err(io::Error::last_os_error());
         }
+        if kind == TokenPrimary {
+            return Ok(true);
+        }
+        let mut level = 0;
+        if GetTokenInformation(
+            token,
+            TokenImpersonationLevel,
+            (&mut level as *mut SECURITY_IMPERSONATION_LEVEL).cast(),
+            size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+            &mut length,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(level >= SecurityImpersonation)
     }
+}
+
+fn shell_token() -> io::Result<Option<OwnedHandle>> {
+    let mut pid = 0;
+    // SAFETY: the window and process are queried synchronously; handles are owned once.
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
+    if pid == 0 {
+        return Ok(None);
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            // Explorer exited between the window lookup and OpenProcess.
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let shell = token(process.as_raw_handle())?;
+    if ordinary(shell.as_raw_handle())? {
+        Ok(Some(shell))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Desktop shell is elevated / 桌面外壳以管理员权限运行",
+        ))
+    }
+}
+
+fn linked_token(current: HANDLE) -> io::Result<Option<OwnedHandle>> {
     let mut linked = TOKEN_LINKED_TOKEN::default();
     let mut length = 0;
     // SAFETY: GetTokenInformation returns a separately owned linked-token handle.
     if unsafe {
         GetTokenInformation(
-            current.as_raw_handle(),
+            current,
             TokenLinkedToken,
             (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
             size_of::<TOKEN_LINKED_TOKEN>() as u32,
@@ -102,14 +148,54 @@ fn normal_token() -> io::Result<OwnedHandle> {
     } != 0
     {
         let linked = unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) };
-        if ordinary(linked.as_raw_handle())? {
-            return Ok(linked);
+        // Without SeTcbPrivilege this can be an identification-only token. It cannot
+        // be upgraded to SecurityImpersonation by DuplicateTokenEx (error 1346).
+        if ordinary(linked.as_raw_handle())? && can_impersonate(linked.as_raw_handle())? {
+            return Ok(Some(linked));
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "No ordinary user token is available for the configuration / 无法取得配置操作所需的普通用户令牌",
-    ))
+    Ok(None)
+}
+
+fn normal_token() -> io::Result<OwnedHandle> {
+    normal_token_with_shell(
+        token(unsafe { GetCurrentProcess() })?,
+        shell_token,
+        Duration::from_secs(10),
+    )
+}
+
+fn normal_token_with_shell(
+    current: OwnedHandle,
+    mut shell: impl FnMut() -> io::Result<Option<OwnedHandle>>,
+    timeout: Duration,
+) -> io::Result<OwnedHandle> {
+    if ordinary(current.as_raw_handle())? {
+        return Ok(current);
+    }
+    // The desktop owner can differ from the administrator who supplied UAC credentials.
+    if let Some(shell) = shell()? {
+        return Ok(shell);
+    }
+    if let Some(linked) = linked_token(current.as_raw_handle())? {
+        return Ok(linked);
+    }
+    // A logon task can run before Explorer creates its desktop window. Keep this
+    // below the resident initialization watchdog and retry only a missing shell.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out waiting for the desktop user's ordinary token / 等待桌面用户的普通权限令牌超时",
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        if let Some(shell) = shell()? {
+            return Ok(shell);
+        }
+    }
 }
 
 fn duplicate(token: HANDLE, kind: TOKEN_TYPE) -> io::Result<OwnedHandle> {
@@ -145,12 +231,16 @@ pub fn run<T: Send>(action: impl FnOnce() -> T + Send) -> Result<T, String> {
         std::thread::Builder::new()
             .name("config-user".into())
             .spawn_scoped(scope, || {
-                let token = normal_token().map_err(|e| e.to_string())?;
+                let token =
+                    normal_token().map_err(|e| format!("Ordinary configuration token: {e}"))?;
                 let impersonation = duplicate(token.as_raw_handle(), TokenImpersonation)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("DuplicateTokenEx (configuration): {e}"))?;
                 // SAFETY: this worker owns the impersonation token and runs no message loop.
                 if unsafe { SetThreadToken(null(), impersonation.as_raw_handle()) } == 0 {
-                    return Err(io::Error::last_os_error().to_string());
+                    return Err(format!(
+                        "SetThreadToken (configuration): {}",
+                        io::Error::last_os_error()
+                    ));
                 }
                 Ok(action())
             })
@@ -324,6 +414,93 @@ mod tests {
         assert!(error.contains("locked.toml"), "{error}");
         drop(locked);
         assert_eq!(read(&path).unwrap(), crate::config::help().as_bytes());
+    }
+
+    #[test]
+    fn identification_token_is_rejected_before_impersonation() {
+        let current = token(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(can_impersonate(current.as_raw_handle()).unwrap());
+        let mut identified = null_mut();
+        // SAFETY: all outputs are initialized; the duplicate is adopted exactly once.
+        unsafe {
+            assert_ne!(
+                DuplicateTokenEx(
+                    current.as_raw_handle(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    null(),
+                    SecurityIdentification,
+                    TokenImpersonation,
+                    &mut identified,
+                ),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        }
+        let identified = unsafe { OwnedHandle::from_raw_handle(identified) };
+        assert!(!can_impersonate(identified.as_raw_handle()).unwrap());
+        assert_eq!(
+            duplicate(identified.as_raw_handle(), TokenImpersonation)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_BAD_IMPERSONATION_LEVEL as i32)
+        );
+        let impersonation = duplicate(current.as_raw_handle(), TokenImpersonation).unwrap();
+        assert!(can_impersonate(impersonation.as_raw_handle()).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires elevation and Explorer; simulates a desktop that is not ready at logon"]
+    fn elevated_configuration_waits_for_desktop_and_times_out_if_missing() {
+        assert!(crate::security::elevated());
+        let current = || token(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(
+            linked_token(current().as_raw_handle()).unwrap().is_none(),
+            "This regression probe needs an identification-only or unavailable linked token"
+        );
+        let mut attempts = 0;
+        let selected = normal_token_with_shell(
+            current(),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Ok(None)
+                } else {
+                    shell_token()
+                }
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(ordinary(selected.as_raw_handle()).unwrap());
+        let impersonation = duplicate(selected.as_raw_handle(), TokenImpersonation).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| unsafe {
+                    assert_ne!(
+                        SetThreadToken(null(), impersonation.as_raw_handle()),
+                        0,
+                        "{}",
+                        io::Error::last_os_error()
+                    );
+                    crate::security::config_mutex()
+                        .map(|handle| CloseHandle(handle))
+                        .unwrap();
+                })
+                .join()
+                .unwrap()
+        });
+
+        let timeout = normal_token_with_shell(current(), || Ok(None), Duration::ZERO).unwrap_err();
+        assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+        let denied = normal_token_with_shell(
+            current(),
+            || Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)),
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
     }
 
     #[test]

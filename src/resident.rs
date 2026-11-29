@@ -290,9 +290,9 @@ impl App {
             // would ask for consent twice.
             None
         } else if lowering {
-            // Updating RunLevel does not remove an administrator-owned task's protected
-            // ACL. Delete while still elevated; the normal successor creates it again.
-            Some(false)
+            // Update while elevated: registering an all-user logon trigger requires
+            // administrator rights even when its action runs at LeastPrivilege.
+            Some(cfg.autostart)
         } else {
             sync_task.then_some(cfg.autostart)
         };
@@ -1148,9 +1148,9 @@ pub fn run(
         }
         let mut msg = MSG::default();
         if let Some(problem) = recovery {
-            // A failed lowering removed the task while still elevated: register it again,
-            // which needs no consent here. After a refused elevation nothing was changed,
-            // and touching an administrator-owned task would only ask for consent again.
+            // A failed lowering changed the task's run level: restore it while still
+            // elevated. After refused elevation the task did not change, so avoid
+            // another consent prompt.
             if crate::security::elevated()
                 && let Err(task_error) = crate::logon::sync(app.cfg.autostart, app.cfg.elevate)
             {

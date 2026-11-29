@@ -85,7 +85,7 @@ fn definition(account: &str, elevated: bool) -> Result<String, String> {
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers>
+  <Triggers><LogonTrigger></LogonTrigger></Triggers>
   <Principals><Principal id="Owner"><UserId>{account}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{level}</RunLevel></Principal></Principals>
   <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
   <Actions Context="Owner"><Exec><Command>{exe}</Command><Arguments>--resident</Arguments></Exec></Actions>
@@ -249,19 +249,10 @@ pub fn sync(enabled: bool, elevated: bool) -> Result<(), String> {
     };
     match update(enabled, elevated, &owner)? {
         (Some(0), _) => Ok(()),
-        (Some(5), _) if !crate::security::elevated() && elevated => helper(enabled, true),
         (Some(5), _) if !crate::security::elevated() => {
-            // An administrator registered the existing task, and updating it would keep
-            // its protected ACL: every later normal start would ask for consent again.
-            // Ask once to delete it, then register the replacement without elevation.
-            helper(false, false)?;
-            if !enabled {
-                return Ok(());
-            }
-            match update(true, false, &owner)? {
-                (Some(0), _) => Ok(()),
-                (_, message) => failed(message),
-            }
+            // An all-user logon trigger needs administrator rights even when the
+            // action runs at LeastPrivilege. Matching tasks are left intact above.
+            helper(enabled, elevated)
         }
         (_, message) => failed(message),
     }
@@ -309,6 +300,16 @@ mod tests {
                 ),
                 (
                     xml.replace("<LogonTrigger>", "<LogonTrigger><Enabled>false</Enabled>"),
+                    false,
+                ),
+                (
+                    xml.replace(
+                        "<LogonTrigger>",
+                        &format!(
+                            "<LogonTrigger><UserId>{}</UserId>",
+                            account_sid(&account().unwrap()).unwrap()
+                        ),
+                    ),
                     false,
                 ),
             ] {
@@ -370,6 +371,30 @@ mod tests {
                 )
                 .unwrap()
             );
+            let legacy = definition(
+                &account_sid(&account().unwrap()).unwrap(),
+                crate::security::elevated(),
+            )
+            .unwrap()
+            .replace("<Settings>", "<Settings><Enabled>false</Enabled>")
+            .replace(
+                "<LogonTrigger>",
+                &format!(
+                    "<LogonTrigger><UserId>{}</UserId>",
+                    account_sid(&account().unwrap()).unwrap()
+                ),
+            );
+            sync_task(name.clone(), Some(legacy)).unwrap();
+            let mut desired = BSTR::new();
+            expected.XmlText(&mut desired).unwrap();
+            sync_task(name.clone(), Some(desired.to_string())).unwrap();
+            assert!(
+                task_matches(
+                    &folder.GetTask(&name).unwrap().Definition().unwrap(),
+                    &expected
+                )
+                .unwrap()
+            );
         }
     }
 
@@ -392,13 +417,6 @@ mod tests {
         let owner = account_sid(&account().unwrap()).unwrap();
         definition(&owner, elevated)
             .unwrap()
-            .replace(
-                &format!(
-                    "<Triggers><LogonTrigger><UserId>{}</UserId></LogonTrigger></Triggers>",
-                    xml(&owner)
-                ),
-                "<Triggers />",
-            )
             .replace("<Settings>", "<Settings><Enabled>false</Enabled>")
     }
     fn wait_probe(operation: &str) -> String {
@@ -431,21 +449,20 @@ mod tests {
         std::fs::write(probe_path("deletion"), format!("{result:?}")).unwrap();
     }
     #[test]
-    #[ignore = "normal helper creates and deletes only a disabled WinSizeP.Test task"]
-    fn normal_creation_probe() {
+    #[ignore = "normal helper verifies an existing disabled WinSizeP.Test task"]
+    fn normal_verification_probe() {
         assert!(
             !crate::security::process_elevated(unsafe {
                 windows_sys::Win32::System::Threading::GetCurrentProcess()
             })
             .unwrap()
         );
-        let result = sync_task(temporary_name(), Some(temporary_definition(false)))
-            .and_then(|_| sync_task(temporary_name(), None));
-        std::fs::write(probe_path("creation"), format!("{result:?}")).unwrap();
+        let result = sync_task(temporary_name(), Some(temporary_definition(false)));
+        std::fs::write(probe_path("verification"), format!("{result:?}")).unwrap();
     }
     #[test]
     #[ignore = "requires administrator rights; creates and removes one disabled WinSizeP.Test task"]
-    fn elevated_task_is_removed_before_normal_recreation() {
+    fn elevated_task_can_be_verified_normally_after_run_level_change() {
         assert!(
             crate::security::process_elevated(unsafe {
                 windows_sys::Win32::System::Threading::GetCurrentProcess()
@@ -469,17 +486,18 @@ mod tests {
             deletion.contains("80070005"),
             "Expected AccessDenied, got {deletion}"
         );
-        sync_task(temporary_name(), None).unwrap();
-        let creation = wait_probe("creation");
-        println!("normal recreation and cleanup after administrator deletion: {creation}");
-        assert_eq!(creation, "Ok(())");
+        sync_task(temporary_name(), Some(temporary_definition(false))).unwrap();
+        let verification = wait_probe("verification");
+        println!("normal verification after administrator changed run level: {verification}");
+        assert_eq!(verification, "Ok(())");
     }
     #[test]
-    fn task_definition_changes_run_level_and_preserves_owner() {
+    fn task_definition_triggers_on_any_logon_and_preserves_owner_and_run_level() {
         for (elevated, level) in [(false, "LeastPrivilege"), (true, "HighestAvailable")] {
             let xml = super::definition("DOMAIN\\User & Name", elevated).unwrap();
             assert!(xml.contains(&format!("<RunLevel>{level}</RunLevel>")));
             assert!(xml.contains("DOMAIN\\User &amp; Name"));
+            assert!(xml.contains("<Triggers><LogonTrigger></LogonTrigger></Triggers>"));
             assert!(xml.contains("<Arguments>--resident</Arguments>"));
         }
     }

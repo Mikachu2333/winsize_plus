@@ -251,8 +251,8 @@ fn describe(section: &str, key: &str) -> (&'static str, &'static str, &'static s
         ("general", "autostart") => (
             "Start when signing in",
             "登录时自动启动",
-            "The program creates or removes its scheduled task automatically.",
-            "程序自动创建或移除计划任务。",
+            "Start in your account when any user signs in. Changing this setting may require administrator approval.",
+            "任意用户登录时以当前账户自动启动；修改此设置可能需要管理员确认。",
         ),
         ("general", "elevate") => (
             "Run as administrator",
