@@ -165,6 +165,22 @@ fn normal_token() -> io::Result<OwnedHandle> {
     )
 }
 
+/// Logon tasks can start minutes before Explorer on a busy machine. Wait before
+/// launching a successor, so its initialization watchdog only covers startup work.
+/// Later configuration operations retain their short timeout.
+pub fn wait_for_desktop_user() -> Result<(), String> {
+    let wait = || {
+        normal_token_with_shell(
+            token(unsafe { GetCurrentProcess() })?,
+            shell_token,
+            Duration::from_secs(6 * 60),
+        )
+    };
+    wait()
+        .map(|_| ())
+        .map_err(|error| format!("Waiting for desktop user / 等待桌面用户就绪: {error}"))
+}
+
 fn normal_token_with_shell(
     current: OwnedHandle,
     mut shell: impl FnMut() -> io::Result<Option<OwnedHandle>>,
@@ -463,7 +479,7 @@ mod tests {
             current(),
             || {
                 attempts += 1;
-                if attempts == 1 {
+                if attempts <= 3 {
                     Ok(None)
                 } else {
                     shell_token()
@@ -472,7 +488,7 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 4);
         assert!(ordinary(selected.as_raw_handle()).unwrap());
         let impersonation = duplicate(selected.as_raw_handle(), TokenImpersonation).unwrap();
         std::thread::scope(|scope| {

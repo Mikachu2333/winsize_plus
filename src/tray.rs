@@ -17,6 +17,8 @@ const CALLBACK: u32 = WM_APP + 41;
 // NIN_KEYSELECT is an SDK macro not exposed by windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 pub const MENU: u32 = WM_APP + 42;
+const REGISTER_TIMER: usize = 0x5754;
+const REGISTER_INTERVAL_MS: u32 = 2000;
 struct MenuTick<'a> {
     tick: &'a mut dyn FnMut(),
     busy: bool,
@@ -95,9 +97,33 @@ fn add(hwnd: HWND, icon: HICON) -> Result<(), String> {
     }
     data.szTip = tip;
     unsafe {
-        desktop::check(Shell_NotifyIconW(NIM_ADD, &data))?;
+        // A queued retry or TaskbarCreated can arrive after registration succeeded.
+        // Updating an existing icon makes those notifications idempotent.
+        if Shell_NotifyIconW(NIM_ADD, &data) == 0 && Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+            return Err(format!("Shell_NotifyIconW / 注册托盘图标: {}", err()));
+        }
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &data);
+    }
+    Ok(())
+}
+
+fn register_or_retry(
+    hwnd: HWND,
+    register: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Explorer may have a desktop window long before its notification area is
+    // ready. Keep our receiver alive and retry through the resident message loop.
+    // SAFETY: hwnd belongs to the caller; the timer has no callback or borrowed data.
+    unsafe {
+        if register().is_ok() {
+            KillTimer(hwnd, REGISTER_TIMER);
+        } else if SetTimer(hwnd, REGISTER_TIMER, REGISTER_INTERVAL_MS, None) == 0 {
+            return Err(format!(
+                "SetTimer (tray retry) / 创建托盘重试计时器: {}",
+                err()
+            ));
+        }
     }
     Ok(())
 }
@@ -110,8 +136,9 @@ unsafe extern "system" fn taskbar_event(
     taskbar_created: usize,
     icon: usize,
 ) -> LRESULT {
-    if message as usize == taskbar_created {
-        let _ = add(hwnd, icon as HICON);
+    if message as usize == taskbar_created || (message == WM_TIMER && wp == REGISTER_TIMER) {
+        let _ = register_or_retry(hwnd, || add(hwnd, icon as HICON));
+        return 0;
     }
     if message == CALLBACK {
         let event = lp as u32 & 0xffff;
@@ -136,6 +163,10 @@ pub struct Tray {
 
 impl Tray {
     pub fn new() -> Result<Self, String> {
+        Self::create(add)
+    }
+
+    fn create(register: impl FnOnce(HWND, HICON) -> Result<(), String>) -> Result<Self, String> {
         unsafe {
             let message = RegisterWindowMessageW(w!("TaskbarCreated"));
             if message == 0 {
@@ -174,7 +205,7 @@ impl Tray {
                 icon,
                 taskbar_created: message as usize,
             };
-            add(hwnd, icon)?;
+            register_or_retry(hwnd, || register(hwnd, icon))?;
             Ok(tray)
         }
     }
@@ -298,6 +329,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
+            KillTimer(self.hwnd, REGISTER_TIMER);
             RemoveWindowSubclass(self.hwnd, Some(taskbar_event), self.taskbar_created);
             Shell_NotifyIconW(NIM_DELETE, &notify_data(self.hwnd));
             DestroyIcon(self.icon);
@@ -309,6 +341,72 @@ impl Drop for Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "creates a temporary tray icon and simulates unavailable Explorer during startup"]
+    fn unavailable_taskbar_retries_and_recovers_without_restarting() {
+        let tray = Tray::create(|_, _| {
+            Err(std::io::Error::from_raw_os_error(0x80004005u32 as i32).to_string())
+        })
+        .expect("A taskbar that is still loading must not abort startup");
+        let registered = || unsafe {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: tray.hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            Shell_NotifyIconGetRect(&id, &mut RECT::default()) >= 0
+        };
+        assert!(!registered());
+        for _ in 0..3 {
+            register_or_retry(tray.hwnd, || Err("Explorer is still loading".into())).unwrap();
+            assert!(!registered());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !registered() && std::time::Instant::now() < deadline {
+            crate::test_support::pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            registered(),
+            "The timer did not recover the pending tray icon"
+        );
+        unsafe {
+            assert_eq!(KillTimer(tray.hwnd, REGISTER_TIMER), 0);
+            // Repeated broadcasts and an already queued timer must leave one icon,
+            // with no retry timer kept alive by NIM_ADD rejecting a duplicate.
+            for message in [tray.taskbar_created as u32, WM_TIMER] {
+                taskbar_event(
+                    tray.hwnd,
+                    message,
+                    REGISTER_TIMER,
+                    0,
+                    tray.taskbar_created,
+                    tray.icon as usize,
+                );
+                assert!(registered());
+                assert_eq!(KillTimer(tray.hwnd, REGISTER_TIMER), 0);
+            }
+            // Model Explorer losing its icons and broadcasting TaskbarCreated.
+            assert_ne!(Shell_NotifyIconW(NIM_DELETE, &notify_data(tray.hwnd)), 0);
+            assert!(!registered());
+            taskbar_event(
+                tray.hwnd,
+                tray.taskbar_created as u32,
+                0,
+                0,
+                tray.taskbar_created,
+                tray.icon as usize,
+            );
+            assert!(registered());
+            assert_eq!(KillTimer(tray.hwnd, REGISTER_TIMER), 0);
+        }
+        let hwnd = tray.hwnd;
+        drop(tray);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+    }
+
     #[test]
     fn keyboard_and_context_activation_open_menu_but_left_click_does_not() {
         unsafe {

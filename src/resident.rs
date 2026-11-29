@@ -1102,24 +1102,30 @@ pub fn run(
             // Keep the requested file untouched so an explicit reload can retry.
             cfg.elevate = crate::security::elevated();
         }
-        let overlay = Overlay::new()?;
-        let _hooks = input::Hooks::start(&cfg)?;
-        input::set_casting(cfg.mousecast.enabled, cfg.keycast.enabled)?;
+        let overlay = Overlay::new().map_err(|e| format!("Overlay / 初始化浮层: {e}"))?;
+        let _hooks =
+            input::Hooks::start(&cfg).map_err(|e| format!("Input hooks / 初始化输入钩子: {e}"))?;
+        input::set_casting(cfg.mousecast.enabled, cfg.keycast.enabled)
+            .map_err(|e| format!("Input annotations / 初始化输入标注: {e}"))?;
         let mut app = App {
             marker: crate::target_marker::TargetMarker::default(),
-            topmost: crate::topmost_marker::Markers::new(&cfg)?,
+            topmost: crate::topmost_marker::Markers::new(&cfg)
+                .map_err(|e| format!("Topmost markers / 初始化置顶标记: {e}"))?,
             paused: false,
             cast: crate::cast::Visuals::new(),
             mousecast: cfg.mousecast.enabled,
             keycast: cfg.keycast.enabled,
-            frames: FrameClock::new(cfg.fps)?,
-            drag_frames: FrameClock::new(120.0)?,
-            operations: desktop::operations::Operations::new()?,
+            frames: FrameClock::new(cfg.fps)
+                .map_err(|e| format!("Frame timer / 初始化绘制计时器: {e}"))?,
+            drag_frames: FrameClock::new(120.0)
+                .map_err(|e| format!("Drag timer / 初始化拖动计时器: {e}"))?,
+            operations: desktop::operations::Operations::new()
+                .map_err(|e| format!("Window operations / 初始化窗口操作线程: {e}"))?,
             cfg,
             path: path.into(),
             overlay,
-            tray: crate::tray::Tray::new()?,
-            preview: Preview::new()?,
+            tray: crate::tray::Tray::new().map_err(|e| format!("Tray / 初始化托盘: {e}"))?,
+            preview: Preview::new().map_err(|e| format!("Preview / 初始化分区预览: {e}"))?,
             neighbors: crate::neighbors::Hint::default(),
             held_window: None,
             preview_latched: false,
@@ -1141,7 +1147,8 @@ pub fn run(
         if app.mousecast {
             app.cast.prepare_mouse(desktop::cursor()?, &app.cfg)?;
         }
-        // Configuration, hooks, renderers and the tray are now usable. Startup task
+        // Configuration, hooks, renderers and the tray receiver are now usable.
+        // The tray registers asynchronously if Explorer is still starting. Startup task
         // synchronization may prompt the user and is not part of resident readiness.
         if let Some(startup) = startup {
             startup.confirm()?;

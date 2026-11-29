@@ -446,6 +446,9 @@ fn execute(args: &[String]) -> Result<(), String> {
             }
         }
         ["--resident"] | ["--resident", "--reopen-settings"] => {
+            if startup.is_none() {
+                config_access::wait_for_desktop_user()?;
+            }
             let requested = config::requested_elevation(&path)?;
             let reopen = values.contains(&"--reopen-settings");
             let mut problem = None;
