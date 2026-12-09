@@ -381,9 +381,7 @@ fn canonicalize(doc: &mut DocumentMut) {
                     if let Some(canonical) = canonical
                         && canonical != text
                     {
-                        let decor = item.as_value().unwrap().decor().clone();
-                        *item = value(canonical);
-                        *item.as_value_mut().unwrap().decor_mut() = decor;
+                        assign(item, value(canonical));
                     }
                 }
             }
@@ -631,6 +629,15 @@ impl Config {
                 "ignore" => self.tr("exclude window", "忽略窗口"),
                 "borders" => self.tr("toggle region outlines", "显示或隐藏框线"),
                 "command" => self.tr("run command", "运行指令"),
+                "fullscreen" => self.tr("maximize window", "最大化窗口"),
+                "centerwindow" => self.tr("center window", "居中窗口"),
+                "version" => self.tr("version", "版本"),
+                "restart" => self.tr("restart", "重启"),
+                "quit" => self.tr("exit", "退出"),
+                "time" => self.tr("show time", "显示时间"),
+                "monitor" => self.tr("show screen info", "显示屏幕信息"),
+                "reload" => self.tr("reload configuration", "重载配置"),
+                "settings" => self.tr("open settings", "打开设置"),
                 "help" => self.tr("help", "帮助"),
                 _ => self.display_name(action),
             };
@@ -872,30 +879,20 @@ impl Config {
                 _ => 6,
             }))
         };
-        let cast = |section: &'static str| -> Result<CastStyle, String> {
-            Ok(CastStyle {
-                enabled: boolean(section, "enabled")?,
-                duration: number(section, "duration_ms", 100, 10000)? as u32,
-                font: font(section)?,
-                font_size: number(section, "font_size", 6, 72)? as i32,
-                foreground: color(section, "foreground")?,
-                background: color(section, "background")?,
-                opacity: number(section, "opacity", 32, 255)? as u8,
-                history: if section == "keycast" {
-                    number(section, "history", 1, 8)? as usize
-                } else {
-                    5
-                },
-                position: if section == "keycast" {
-                    choice(
-                        section,
-                        "position",
-                        &["bottom-left", "bottom-right", "top-left", "top-right"],
-                    )?
-                } else {
-                    "pointer".into()
-                },
-            })
+        let keycast = CastStyle {
+            enabled: boolean("keycast", "enabled")?,
+            duration: number("keycast", "duration_ms", 100, 10000)? as u32,
+            font: font("keycast")?,
+            font_size: number("keycast", "font_size", 6, 72)? as i32,
+            foreground: color("keycast", "foreground")?,
+            background: color("keycast", "background")?,
+            opacity: number("keycast", "opacity", 32, 255)? as u8,
+            history: number("keycast", "history", 1, 8)? as usize,
+            position: choice(
+                "keycast",
+                "position",
+                &["bottom-left", "bottom-right", "top-left", "top-right"],
+            )?,
         };
         let crosshair_unified = choice("crosshair", "mode", &["unified", "custom"])? == "unified";
         let horizontal = line("horizontal")?;
@@ -970,7 +967,7 @@ impl Config {
                 color: crate::colors::accent(),
                 dark: crate::overlay::dark(),
             },
-            keycast: cast("keycast")?,
+            keycast,
             zh: language == "zh-CN" || (language == "auto" && system_zh()),
             alt: choice("shortcuts", "alt", &["left", "right", "both"])?,
             mouse_enabled: boolean("shortcuts", "mouse_enabled")?,
@@ -1226,7 +1223,24 @@ fn migrate_default_regions(doc: &mut DocumentMut) {
     }
 }
 
+fn normalize_inline_tables(doc: &mut DocumentMut) {
+    let keys: Vec<String> = doc
+        .as_table()
+        .iter()
+        .filter(|(_, v)| v.is_inline_table())
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for key in keys {
+        if let Some(item) = doc.as_table_mut().get_mut(&key)
+            && let Some(inline) = item.as_inline_table()
+        {
+            *item = Item::Table(inline.clone().into_table());
+        }
+    }
+}
+
 fn migrate(doc: &mut DocumentMut) -> Result<(), String> {
+    normalize_inline_tables(doc);
     migrate_equal_thirds(doc);
     migrate_default_regions(doc);
     // Obsolete sections are ignored by the UI and retained in the user's document.
@@ -1347,13 +1361,10 @@ fn migrate(doc: &mut DocumentMut) -> Result<(), String> {
                 .unwrap_or(48);
             doc["outline"]["fill_opacity"] = value(alpha);
         }
-        if doc
-            .get("tip")
-            .and_then(|v| v.get("font_size"))
-            .and_then(Item::as_integer)
-            == Some(16)
+        if let Some(tip) = doc.get_mut("tip").and_then(Item::as_table_mut)
+            && tip.get("font_size").and_then(Item::as_integer) == Some(16)
         {
-            doc["tip"]["font_size"] = value(12);
+            tip["font_size"] = value(12);
         }
     }
     // Key bindings are user data. Historical defaults cannot distinguish an old
@@ -1421,6 +1432,7 @@ fn migrate_equal_thirds(doc: &mut DocumentMut) {
 }
 
 fn recover(doc: &mut DocumentMut) -> Result<Config, String> {
+    normalize_inline_tables(doc);
     // Dropping a conflicting preset would reinterpret its bindings as actions.
     // Reject before canonicalization or any other document mutation.
     if let Some((key, _)) = doc
@@ -1660,12 +1672,14 @@ fn write_before_replace(
     before_replace: impl FnOnce(),
 ) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::*;
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let temp = path.with_extension(format!("{}.{nonce}.tmp", std::process::id()));
-    let backup = path.with_extension(format!("{}.{nonce}.conflict.toml", std::process::id()));
+    let temp = path.with_extension(format!("{}.{nonce}.{seq}.tmp", std::process::id()));
+    let backup = path.with_extension(format!("{}.{nonce}.{seq}.conflict.toml", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1791,9 +1805,17 @@ pub fn requested_elevation(path: &Path) -> Result<bool, String> {
     crate::config_access::run(|| requested_elevation_inner(path))?
 }
 fn requested_elevation_inner(path: &Path) -> Result<bool, String> {
+    let _lock = lock()?;
     let text = match fs::read(path) {
         Ok(bytes) => decode(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => help().to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let legacy = path.with_file_name("winsizep_config");
+            match fs::read(&legacy) {
+                Ok(bytes) => decode(&bytes)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => help().to_owned(),
+                Err(error) => return Err(crate::config_access::error(&legacy, &error.to_string())),
+            }
+        }
         Err(error) => return Err(crate::config_access::error(path, &error.to_string())),
     };
     let (mut doc, _) = document(&text)?;
@@ -1849,12 +1871,12 @@ fn load_snapshot_inner(path: &Path, edit: Option<(&Identity, Switch)>) -> Result
         Ok(bytes) => (bytes, false),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let legacy = path.with_file_name("winsizep_config");
-            match fs::read(legacy) {
+            match fs::read(&legacy) {
                 Ok(bytes) => (bytes, true),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     (help().as_bytes().to_vec(), true)
                 }
-                Err(err) => return Err(crate::config_access::error(path, &err.to_string())),
+                Err(err) => return Err(crate::config_access::error(&legacy, &err.to_string())),
             }
         }
         Err(err) => return Err(crate::config_access::error(path, &err.to_string())),
@@ -2968,5 +2990,21 @@ My = "Center"
         );
         fs::remove_file(path).unwrap();
         fs::remove_dir(folder).unwrap();
+    }
+    #[test]
+    fn inline_table_sections_migrate_and_recover_without_panicking_or_losing_values() {
+        let source = concat!(
+            "general = { elevate = true, language = 'zh-CN' }\n",
+            "outline = { highlight_opacity = 99 }\n",
+            "tip = { font_size = 16, duration_ms = 5000 }\n",
+        );
+        let (mut doc, _) = document(source).unwrap();
+        migrate(&mut doc).unwrap();
+        let cfg = recover(&mut doc).unwrap();
+        assert!(cfg.elevate);
+        assert!(cfg.zh);
+        assert_eq!(cfg.duration, 5000);
+        assert_eq!(cfg.highlight_opacity, 99);
+        assert!(cfg.help_text().contains("Alt + F = 最大化窗口"));
     }
 }

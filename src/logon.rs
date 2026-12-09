@@ -101,19 +101,18 @@ impl Drop for Apartment {
 }
 
 pub fn sync_direct(enabled: bool, elevated: bool, owner: &str) -> Result<(), windows::core::Error> {
+    let sid = account_sid(owner).map_err(|message| {
+        windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), message)
+    })?;
     let name = BSTR::from(format!(
         "{}-{}",
         crate::identity::NAME.replace(' ', "-"),
         owner.replace('!', "!!").replace('\\', "!")
     ));
     let task = if enabled {
-        Some(
-            account_sid(owner)
-                .and_then(|sid| definition(&sid, elevated))
-                .map_err(|message| {
-                    windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), message)
-                })?,
-        )
+        Some(definition(&sid, elevated).map_err(|message| {
+            windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), message)
+        })?)
     } else {
         None
     };
@@ -188,8 +187,9 @@ fn task_matches(
         triggers.Count(&mut count)?;
         for index in 1..=count {
             if let Ok(logon) = triggers.get_Item(index)?.cast::<ILogonTrigger>() {
-                logon.UserId(&mut user)?;
-                logon.SetUserId(&normalize(&user)?)?;
+                let mut trigger_user = BSTR::new();
+                logon.UserId(&mut trigger_user)?;
+                logon.SetUserId(&normalize(&trigger_user)?)?;
             }
         }
         actual.SetRegistrationInfo(&expected.RegistrationInfo()?)?;
@@ -221,23 +221,34 @@ fn update(enabled: bool, elevated: bool, owner: &str) -> Result<(Option<i32>, St
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let reader = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
     if let Err(error) =
         crate::wait_process(child.as_raw_handle(), std::time::Duration::from_secs(30))
     {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
         return Err(error);
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    let mut error = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut error);
-    }
+    let error = reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
     Ok((status.code(), format!("{} ({status})", error.trim())))
 }
 
 pub fn sync(enabled: bool, elevated: bool) -> Result<(), String> {
-    let owner = account()?;
+    // Query the desktop user's SAM account so over-the-shoulder UAC elevation still
+    // registers/removes the task for the interactive desktop owner.
+    let owner = crate::config_access::run(account)??;
     let failed = |message: String| Err(format!("Autostart / 自动启动: {message}"));
     let helper = |enabled: bool, elevated: bool| {
         crate::elevated_helper(&format!(

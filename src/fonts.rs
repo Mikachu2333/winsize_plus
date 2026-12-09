@@ -70,12 +70,20 @@ impl Font {
         } else {
             let height = unsafe {
                 let dc = GetDC(null_mut());
-                let old = SelectObject(dc, handle);
-                let mut metrics = TEXTMETRICW::default();
-                GetTextMetricsW(dc, &mut metrics);
-                SelectObject(dc, old);
-                ReleaseDC(null_mut(), dc);
-                (metrics.tmHeight + metrics.tmExternalLeading).max(1)
+                if dc.is_null() {
+                    1
+                } else {
+                    let old = SelectObject(dc, handle);
+                    let mut metrics = TEXTMETRICW::default();
+                    let ok = GetTextMetricsW(dc, &mut metrics) != 0;
+                    SelectObject(dc, old);
+                    ReleaseDC(null_mut(), dc);
+                    if ok {
+                        (metrics.tmHeight + metrics.tmExternalLeading).max(1)
+                    } else {
+                        1
+                    }
+                }
             };
             Ok(Self(handle, height))
         }
@@ -131,16 +139,18 @@ pub fn families() -> Vec<String> {
     let mut names = Vec::<String>::new();
     unsafe {
         let dc = GetDC(null_mut());
-        let face = LOGFONTW {
-            lfCharSet: DEFAULT_CHARSET,
-            ..Default::default()
-        };
-        EnumFontFamiliesExW(dc, &face, Some(collect), from_mut(&mut names) as isize, 0);
-        ReleaseDC(null_mut(), dc);
+        if !dc.is_null() {
+            let face = LOGFONTW {
+                lfCharSet: DEFAULT_CHARSET,
+                ..Default::default()
+            };
+            EnumFontFamiliesExW(dc, &face, Some(collect), from_mut(&mut names) as isize, 0);
+            ReleaseDC(null_mut(), dc);
+        }
     }
     names.sort_by_key(|name| name.to_lowercase());
-    names.dedup();
-    names.retain(|name| name != "SystemFont");
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names.retain(|name| !name.eq_ignore_ascii_case("SystemFont"));
     names.insert(0, "SystemFont".into());
     names
 }
@@ -262,20 +272,24 @@ impl TextLayout {
                 let mut units = [0u16; 2];
                 let units = ch.encode_utf16(&mut units);
                 let mut selected = layout.fonts.0.len() - 1;
-                for (index, font) in layout.fonts.0.iter().enumerate() {
-                    SelectObject(dc, font.0);
-                    let mut glyphs = [0u16; 2];
-                    if GetGlyphIndicesW(
-                        dc,
-                        units.as_ptr(),
-                        units.len() as i32,
-                        glyphs.as_mut_ptr(),
-                        GGI_MARK_NONEXISTING_GLYPHS,
-                    ) != GDI_ERROR as u32
-                        && glyphs[..units.len()].iter().all(|glyph| *glyph != 0xffff)
-                    {
-                        selected = index;
-                        break;
+                // GetGlyphIndicesW only decodes BMP code units; surrogate pairs always report
+                // missing, so skip probing and let GDI font linking handle non-BMP characters.
+                if units.len() == 1 {
+                    for (index, font) in layout.fonts.0.iter().enumerate() {
+                        SelectObject(dc, font.0);
+                        let mut glyph = 0u16;
+                        if GetGlyphIndicesW(
+                            dc,
+                            units.as_ptr(),
+                            1,
+                            &mut glyph,
+                            GGI_MARK_NONEXISTING_GLYPHS,
+                        ) != GDI_ERROR as u32
+                            && glyph != 0xffff
+                        {
+                            selected = index;
+                            break;
+                        }
                     }
                 }
                 SelectObject(dc, layout.fonts.0[selected].0);
@@ -414,11 +428,20 @@ impl TextLayout {
                                 width: 0,
                             };
                         }
-                        current.runs.push(Run {
-                            font: run.font,
-                            text: units.to_vec(),
-                            width: size.cx,
-                        });
+                        if let Some(prev) = current
+                            .runs
+                            .last_mut()
+                            .filter(|prev| prev.font == run.font && !prev.is_tab())
+                        {
+                            prev.text.extend_from_slice(units);
+                            prev.width += size.cx;
+                        } else {
+                            current.runs.push(Run {
+                                font: run.font,
+                                text: units.to_vec(),
+                                width: size.cx,
+                            });
+                        }
                         current.width += size.cx;
                     }
                 }
