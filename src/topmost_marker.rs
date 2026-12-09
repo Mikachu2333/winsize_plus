@@ -452,7 +452,9 @@ impl Markers {
         // and skip our own process's high-frequency overlay updates.
         for (first, last) in [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE),
+            // STATECHANGE is 0x800A and LOCATIONCHANGE is 0x800B. SetWinEventHook
+            // rejects a range whose minimum is greater than its maximum (error 1426).
+            (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         ] {
