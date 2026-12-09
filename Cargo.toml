@@ -6,7 +6,7 @@ rust-version = "1.88"
 
 [dependencies]
 unicode-width = { version = "0.2.3", default-features = false }
-windows = { version = "0.62.2", default-features = false, features = [
+windows = { version = "0.101.0", default-features = false, features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
@@ -18,12 +18,12 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_UI_Shell",
 ] }
 # windows 0.62.2 depends on windows-numerics 0.3.1.
-windows-numerics = { version = "=0.3.1", default-features = false }
+windows-numerics = { version = "0.101.0", default-features = false }
 toml_edit = { version = "0.25.21", default-features = false, features = [
     "parse",
     "display",
 ] }
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
