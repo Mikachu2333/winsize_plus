@@ -200,6 +200,12 @@ unsafe extern "system" fn taskbar_event(
     unsafe { DefSubclassProc(hwnd, message, wp, lp) }
 }
 
+fn contains_inflated(rect: &RECT, point: POINT, pad: i32) -> bool {
+    point.x >= rect.left.saturating_sub(pad)
+        && point.x < rect.right.saturating_add(pad)
+        && point.y >= rect.top.saturating_sub(pad)
+        && point.y < rect.bottom.saturating_add(pad)
+}
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
@@ -327,7 +333,7 @@ impl Tray {
                 ..Default::default()
             };
             let has_rect = Shell_NotifyIconGetRect(&id, &mut icon_rect) >= 0;
-            if use_icon_rect {
+            if keyboard_activated || use_icon_rect {
                 point = if has_rect {
                     POINT {
                         x: icon_rect.left,
@@ -337,21 +343,14 @@ impl Tray {
                     desktop::cursor()?
                 };
             } else if has_rect {
-                // Clamp the anchor near the icon/taskbar monitor to prevent spoofed off-screen coordinates.
-                if let Ok(screen) = desktop::screen(
-                    POINT {
-                        x: icon_rect.left,
-                        y: icon_rect.top,
-                    },
-                    0,
-                ) {
-                    point.x = point
-                        .x
-                        .clamp(screen.full.x, screen.full.x + screen.full.width);
-                    point.y = point
-                        .y
-                        .clamp(screen.full.y, screen.full.y + screen.full.height);
+                // A lower-integrity process can forge CALLBACK coordinates. Only a cursor
+                // that is actually on the icon may open the elevated menu, and the menu
+                // is anchored there rather than at the supplied point.
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor) == 0 || !contains_inflated(&icon_rect, cursor, 8) {
+                    return Ok(None);
                 }
+                point = cursor;
             }
             let menu = CreatePopupMenu();
             if menu.is_null() {
