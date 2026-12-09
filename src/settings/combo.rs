@@ -229,8 +229,25 @@ fn rebuild(combo: HWND, search: &Search, indices: &[usize]) {
     }
     send(combo, WM_SETREDRAW, 1, 0);
     send(info.hwndList, WM_SETREDRAW, 1, 0);
-    if !list_visible {
-        unsafe {
+    unsafe {
+        InvalidateRect(combo, std::ptr::null(), 1);
+        InvalidateRect(info.hwndList, std::ptr::null(), 1);
+        if list_visible {
+            // CB_SHOWDROPDOWN(TRUE) does not resize a list that is already open.
+            // A height change re-enters size_dropdown through WM_WINDOWPOSCHANGING.
+            let mut rect = RECT::default();
+            if GetWindowRect(info.hwndList, &mut rect) != 0 {
+                SetWindowPos(
+                    info.hwndList,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    (rect.right - rect.left).max(1),
+                    1,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+        } else {
             ShowWindow(info.hwndList, SW_HIDE);
         }
     }
@@ -479,7 +496,11 @@ unsafe extern "system" fn edit_proc(
             && !SEARCHES.with_borrow(|s| s.get(&data).is_some_and(|s| s.composing))
         {
             if wp == 13 {
-                if send(combo, CB_GETCURSEL, 0, 0) < 0 && send(combo, CB_GETCOUNT, 0, 0) > 0 {
+                let count = send(combo, CB_GETCOUNT, 0, 0);
+                let selected = send(combo, CB_GETCURSEL, 0, 0);
+                // The "No matches" placeholder has item data -1. Selecting it would
+                // replace the typed query with that label.
+                if selected < 0 && count > 0 && send(combo, CB_GETITEMDATA, 0, 0) >= 0 {
                     send(combo, CB_SETCURSEL, 0, 0);
                 }
                 if !confirm(combo) {

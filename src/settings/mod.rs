@@ -82,6 +82,13 @@ const SAVE_STATUS_TIMER: usize = 2;
 const ERROR_STATUS_DURATION: Duration = Duration::from_secs(10);
 thread_local! { static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) }; }
 thread_local! { static UPDATING: Cell<bool> = const { Cell::new(false) }; }
+#[derive(Clone, Copy)]
+struct ColorRequest {
+    owner: HWND,
+    rgb: u32,
+    index: usize,
+}
+thread_local! { static COLOR_REQUEST: Cell<Option<ColorRequest>> = const { Cell::new(None) }; }
 thread_local! {
     static DISPLAY_UPDATE: Cell<bool> = const { Cell::new(false) };
     static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) };
@@ -108,7 +115,12 @@ pub fn open() -> Result<(), String> {
     unsafe {
         let existing = FindWindowW(CLASS, null());
         if !existing.is_null() {
-            ShowWindowAsync(existing, SW_RESTORE);
+            let show = if IsIconic(existing) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindowAsync(existing, show);
             SetForegroundWindow(existing);
             PostMessageW(existing, SEARCH_FOCUS, 0, 0);
             return Ok(());
@@ -236,6 +248,17 @@ impl Row {
         self.controls[slot]
     }
 }
+impl Drop for Row {
+    fn drop(&mut self) {
+        for hwnd in self.controls {
+            if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
 struct Editor {
     search: Search,
     cast: crate::cast::Visuals,
@@ -313,6 +336,54 @@ fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
             return wp as isize;
         }
         SendMessageW(hwnd, msg, wp, lp)
+    }
+}
+fn wheel_steps(hwnd: HWND, delta: i32) -> i32 {
+    unsafe {
+        let acc = (GetPropW(hwnd, w!("WheelRemain")) as isize as i32).saturating_add(delta);
+        let steps = acc / WHEEL_DELTA as i32;
+        SetPropW(
+            hwnd,
+            w!("WheelRemain"),
+            (acc % WHEEL_DELTA as i32) as isize as usize as HANDLE,
+        );
+        steps
+    }
+}
+fn scroll_list(hwnd: HWND, delta: i32) {
+    let steps = wheel_steps(hwnd, delta);
+    if steps == 0 {
+        return;
+    }
+    let top = send(hwnd, LB_GETTOPINDEX, 0, 0) as i32;
+    let count = send(hwnd, LB_GETCOUNT, 0, 0) as i32;
+    send(
+        hwnd,
+        LB_SETTOPINDEX,
+        (top - steps * 3).clamp(0, (count - 1).max(0)) as usize,
+        0,
+    );
+}
+/// Translate a shortcut-capture key. IME delivers VK_PROCESSKEY; map the scan code
+/// with this thread's layout instead of rejecting every letter as reserved.
+fn recorded_vk(wp: WPARAM, lp: LPARAM) -> u32 {
+    let mut vk = wp as u32;
+    let scan = (lp as u32 >> 16) & 0xff;
+    let extended = lp & (1 << 24) != 0;
+    if vk == 0xE5 {
+        let scan_ex = scan | if extended { 0xE000 } else { 0 };
+        let mapped = unsafe { MapVirtualKeyExW(scan_ex, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0)) };
+        if mapped != 0 {
+            vk = mapped;
+        }
+    }
+    config::physical_key(vk, scan, extended)
+}
+fn remove_props(hwnd: HWND, names: &[*const u16]) {
+    unsafe {
+        for name in names {
+            RemovePropW(hwnd, *name);
+        }
     }
 }
 fn caption(hwnd: HWND) -> String {
@@ -2219,14 +2290,19 @@ impl Editor {
         unsafe {
             GetClientRect(self.panes[pane], &mut rect);
         }
-        let amount = match command as i32 {
+        let command_id = command as i32;
+        // SB_ENDSCROLL is 8. Treating the notification as a pixel delta jumps the page.
+        if command_id == SB_ENDSCROLL {
+            return Ok(());
+        }
+        let amount = match command_id {
             SB_LINEUP => -self.s(40),
             SB_LINEDOWN => self.s(40),
             SB_PAGEUP => -rect.bottom,
             SB_PAGEDOWN => rect.bottom,
             _ => delta,
         };
-        if command as i32 == SB_THUMBTRACK || command as i32 == SB_THUMBPOSITION {
+        if command_id == SB_THUMBTRACK || command_id == SB_THUMBPOSITION {
             let mut info = SCROLLINFO {
                 cbSize: size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_TRACKPOS,
@@ -2236,6 +2312,10 @@ impl Editor {
                 GetScrollInfo(self.panes[pane], SB_VERT, &mut info);
             }
             self.scroll[pane] = info.nTrackPos;
+        } else if command_id == SB_TOP {
+            self.scroll[pane] = 0;
+        } else if command_id == SB_BOTTOM {
+            self.scroll[pane] = i32::MAX;
         } else {
             self.scroll[pane] = self.scroll[pane].saturating_add(amount);
         }
@@ -2953,26 +3033,15 @@ impl Editor {
     fn color_dialog(&mut self, index: usize) -> Result<(), String> {
         let row = &self.rows[index];
         let rgb = u32::from_str_radix(caption(row.c(0)).trim_start_matches('#'), 16).unwrap_or(0);
-        let mut colors = [0u32; 16];
-        let mut dialog = CHOOSECOLORW {
-            lStructSize: size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: self.window.0,
-            rgbResult: (rgb >> 16) | (rgb & 0xff00) | ((rgb & 255) << 16),
-            lpCustColors: colors.as_mut_ptr(),
-            Flags: CC_FULLOPEN | CC_RGBINIT,
-            ..Default::default()
-        };
-        if unsafe { ChooseColorW(&mut dialog) } != 0 {
-            let result = dialog.rgbResult;
-            for (channel, n) in [result & 255, (result >> 8) & 255, (result >> 16) & 255]
-                .into_iter()
-                .enumerate()
-            {
-                set_text(row.c(channel + 3), &n.to_string());
-            }
-            self.dirty.insert(index);
-            self.save()?;
-        }
+        // ChooseColorW pumps messages. Queue the dialog so it runs after the editor
+        // RefCell is released; opening it here drops activate, timer, and save messages.
+        COLOR_REQUEST.with(|slot| {
+            slot.set(Some(ColorRequest {
+                owner: self.window.0,
+                rgb,
+                index,
+            }));
+        });
         Ok(())
     }
     fn command(&mut self, id: i32, event: u32, sender: HWND) -> Result<(), String> {
@@ -3608,6 +3677,39 @@ fn settings_command(id: i32, event: u32, sender: HWND, confirm: impl FnOnce(HWND
         send(sender, BM_SETCHECK, 1, 0);
     }
     with_editor(|editor| editor.command(id, event, sender));
+    open_color_dialog();
+}
+fn open_color_dialog() {
+    let Some(request) = COLOR_REQUEST.with(Cell::take) else {
+        return;
+    };
+    let mut colors = [0u32; 16];
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: request.owner,
+        rgbResult: (request.rgb >> 16) | (request.rgb & 0xff00) | ((request.rgb & 255) << 16),
+        lpCustColors: colors.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    if unsafe { ChooseColorW(&mut dialog) } == 0 {
+        return;
+    }
+    let result = dialog.rgbResult;
+    with_editor(|editor| {
+        let Some(row) = editor.rows.get(request.index) else {
+            return Ok(());
+        };
+        let channels = [row.c(3), row.c(4), row.c(5)];
+        for (control, n) in channels
+            .into_iter()
+            .zip([result & 255, (result >> 8) & 255, (result >> 16) & 255])
+        {
+            set_text(control, &n.to_string());
+        }
+        editor.dirty.insert(request.index);
+        editor.save()
+    });
 }
 fn size_dropdown(root: HWND, combo: HWND, position: &mut WINDOWPOS) {
     // SAFETY: all handles belong to this UI thread; WINDOWPOS is live for the callback.
@@ -3687,6 +3789,7 @@ unsafe extern "system" fn control_proc(
         }
         let combo = GetPropW(hwnd, w!("OwnerCombo"));
         if message == WM_WINDOWPOSCHANGING
+            && lp != 0
             && !combo.is_null()
             && (*(lp as *const WINDOWPOS)).flags & SWP_NOSIZE == 0
         {
@@ -3696,9 +3799,22 @@ unsafe extern "system" fn control_proc(
             return result;
         }
         if message == WM_NCDESTROY {
-            RemovePropW(hwnd, w!("ShortcutCapture"));
-            RemovePropW(hwnd, w!("ShortcutZh"));
-            RemovePropW(hwnd, w!("OwnerCombo"));
+            remove_props(
+                hwnd,
+                &[
+                    w!("ShortcutCapture"),
+                    w!("ShortcutZh"),
+                    w!("OwnerCombo"),
+                    w!("SettingsCombo"),
+                    w!("Separator"),
+                    w!("FontPicker"),
+                    w!("DragIndex"),
+                    w!("SettingsTheme"),
+                    w!("WheelRemain"),
+                    w!("SizeCount"),
+                    w!("PaintCount"),
+                ],
+            );
             RemoveWindowSubclass(hwnd, Some(control_proc), 1);
             return DefSubclassProc(hwnd, message, wp, lp);
         }
@@ -3724,14 +3840,17 @@ unsafe extern "system" fn control_proc(
                 set_text(hint, &shortcut_caption(&caption(hwnd), false, zh));
             }
             if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                // Alt+F4 closes the window; recording must not swallow it.
+                if wp == 0x73 && GetKeyState(0x12) < 0 {
+                    return DefSubclassProc(hwnd, message, wp, lp);
+                }
                 if GetPropW(hwnd, w!("ShortcutCapture")) as usize == 2
                     && !matches!(wp, 9 | 13 | 27)
                     && GetKeyState(0x11) >= 0
                 {
                     return 0;
                 }
-                let key =
-                    config::physical_key(wp as u32, (lp as u32 >> 16) & 0xff, lp & (1 << 24) != 0);
+                let key = recorded_vk(wp, lp);
                 if !config::reserved_key(key) && GetKeyState(0x11) >= 0 {
                     let name = config::shortcut_name(&format!("VK:{key:02X}"));
                     set_text(hwnd, &name);
@@ -3760,11 +3879,13 @@ unsafe extern "system" fn control_proc(
             }
             if message == WM_GETDLGCODE && lp != 0 {
                 let routed = &*(lp as *const MSG);
-                let key = config::physical_key(
-                    routed.wParam as u32,
-                    (routed.lParam as u32 >> 16) & 0xff,
-                    routed.lParam & (1 << 24) != 0,
-                );
+                if matches!(routed.message, WM_CHAR | WM_SYSCHAR) {
+                    return DefSubclassProc(hwnd, message, wp, lp) | DLGC_WANTMESSAGE as isize;
+                }
+                if !matches!(routed.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    return DefSubclassProc(hwnd, message, wp, lp);
+                }
+                let key = recorded_vk(routed.wParam, routed.lParam);
                 if !config::reserved_key(key) {
                     return DefSubclassProc(hwnd, message, wp, lp) | DLGC_WANTMESSAGE as isize;
                 }
@@ -3919,8 +4040,18 @@ unsafe extern "system" fn control_proc(
             PostMessageW(root as HWND, HOVER, 0, 0);
         }
         if message == WM_MOUSEWHEEL {
-            if id == SEARCH_RESULTS {
-                return DefSubclassProc(hwnd, message, wp, lp);
+            let wheel = (wp >> 16) as u16 as i16 as i32;
+            let modified = GetKeyState(0x11) < 0 || GetKeyState(0x10) < 0;
+            if id == SEARCH_RESULTS
+                || (class.eq_ignore_ascii_case("listbox")
+                    && GetPropW(hwnd, w!("OwnerCombo")).is_null())
+            {
+                // Eat the message here. DefWindowProc forwards Ctrl/Shift or a zero
+                // scroll-line setting back to the parent, which SendMessages us again.
+                if !modified {
+                    scroll_list(hwnd, wheel);
+                }
+                return 0;
             }
             let owner = GetPropW(hwnd, w!("OwnerCombo"));
             let combo = if class.eq_ignore_ascii_case("combobox") {
@@ -3934,15 +4065,9 @@ unsafe extern "system" fn control_proc(
                     ..Default::default()
                 };
                 GetComboBoxInfo(combo, &mut info);
-                let wheel = (wp >> 16) as u16 as i16 as i32;
-                let top = send(info.hwndList, LB_GETTOPINDEX, 0, 0) as i32;
-                let count = send(info.hwndList, LB_GETCOUNT, 0, 0) as i32;
-                send(
-                    info.hwndList,
-                    LB_SETTOPINDEX,
-                    (top - wheel / WHEEL_DELTA as i32 * 3).clamp(0, (count - 1).max(0)) as usize,
-                    0,
-                );
+                if !modified {
+                    scroll_list(info.hwndList, wheel);
+                }
                 return 0;
             }
             PostMessageW(root as HWND, WM_MOUSEWHEEL, wp, lp);
@@ -3994,6 +4119,22 @@ unsafe extern "system" fn pane_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             WM_DRAWITEM | WM_MEASUREITEM => SendMessageW(root, message, wp, lp),
             // Only the main window closes; a pane must outlive its controls.
             WM_CLOSE => 0,
+            WM_NCDESTROY => {
+                remove_props(
+                    hwnd,
+                    &[
+                        w!("SearchMatch"),
+                        w!("SearchLeft"),
+                        w!("SearchTop"),
+                        w!("SearchRight"),
+                        w!("SearchBottom"),
+                        w!("WheelRemain"),
+                        w!("Separator"),
+                        w!("SettingsTheme"),
+                    ],
+                );
+                DefWindowProcW(hwnd, message, wp, lp)
+            }
             WM_VSCROLL => {
                 PostMessageW(root, WM_VSCROLL, wp, hwnd as isize);
                 0
@@ -4040,6 +4181,22 @@ unsafe extern "system" fn pane_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_NCDESTROY => {
+            remove_props(
+                hwnd,
+                &[
+                    w!("PreviewSuspended"),
+                    w!("PreviewActivationPending"),
+                    w!("ReadyTab"),
+                    w!("LayoutCount"),
+                    w!("LayoutBusy"),
+                    w!("ResizeQueued"),
+                    w!("SettingsTheme"),
+                    w!("WheelRemain"),
+                ],
+            );
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
         WM_MOUSEWHEEL => {
             if !forward_search_wheel(hwnd, wp, lp) {
                 with_editor(|e| {
@@ -4057,7 +4214,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         GetClientRect(hwnd, &mut client);
                         if PtInRect(&client, point) != 0 {
                             let delta = (wp >> 16) as u16 as i16 as i32;
-                            e.scroll_by(pane, u16::MAX, -delta * 120 / WHEEL_DELTA as i32)?;
+                            let steps = wheel_steps(e.panes[pane], delta);
+                            if steps != 0 {
+                                e.scroll_by(pane, u16::MAX, -steps * e.s(40))?;
+                            }
                         }
                     }
                     Ok(())
@@ -4132,6 +4292,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             result
         },
         WM_GETMINMAXINFO => {
+            if lp == 0 {
+                return 0;
+            }
             unsafe {
                 let info = &mut *(lp as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96);
@@ -4295,10 +4458,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             0
         }
         WM_DRAWITEM => {
+            if lp == 0 {
+                return 0;
+            }
             crate::settings::paint::draw(hwnd, unsafe { &*(lp as *const DRAWITEMSTRUCT) });
             1
         }
         WM_MEASUREITEM => {
+            if lp == 0 {
+                return 0;
+            }
             unsafe {
                 (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight =
                     36 * GetDpiForWindow(hwnd).max(96) / 96;
@@ -4493,13 +4662,15 @@ pub fn run(path: &Path) -> Result<(), String> {
         crate::settings::theme::apply(hwnd);
         desktop::check(SetPropW(hwnd, w!("PreviewSuspended"), 1usize as HANDLE))?;
         // Settings may retain an elevated token after the resident is restarted normally.
-        // Only this payload-free lifecycle message is allowed across that boundary.
-        desktop::check(ChangeWindowMessageFilterEx(
-            hwnd,
-            APP_EXIT,
-            MSGFLT_ALLOW,
-            null_mut(),
-        ))?;
+        // Only payload-free messages are allowed across that boundary.
+        for message in [APP_EXIT, SEARCH_FOCUS] {
+            desktop::check(ChangeWindowMessageFilterEx(
+                hwnd,
+                message,
+                MSGFLT_ALLOW,
+                null_mut(),
+            ))?;
+        }
         let corners = DWMWCP_ROUND;
         DwmSetWindowAttribute(
             hwnd,
@@ -4748,6 +4919,17 @@ mod tests {
         editor
             .command(BASE + target as i32 * STRIDE, EN_CHANGE, edit)
             .unwrap();
+        editor.scroll_by(1, u16::MAX, -100000).unwrap();
+        let parked = editor.scroll[1];
+        editor.scroll_by(1, SB_LINEDOWN as u16, 0).unwrap();
+        let moved = editor.scroll[1];
+        assert!(moved > parked);
+        editor
+            .scroll_by(1, SB_ENDSCROLL as u16, SB_ENDSCROLL as i32)
+            .unwrap();
+        assert_eq!(editor.scroll[1], moved, "SB_ENDSCROLL must not nudge the page");
+        editor.scroll_by(1, SB_TOP as u16, SB_TOP as i32).unwrap();
+        assert_eq!(editor.scroll[1], 0);
         editor.scroll_by(1, u16::MAX, -100000).unwrap();
         editor.reveal_row(target).unwrap();
         assert_eq!(caption(editor.rows[target].c(0)), "10sw|10sh|70sw|70sh");

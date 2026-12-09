@@ -96,7 +96,7 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                     COLOR_WINDOWTEXT
                 }),
             );
-            if !selected {
+            if !selected && !crate::settings::theme::contrast() {
                 FillRect(dc, &rect, crate::settings::theme::control());
                 SetTextColor(dc, crate::settings::theme::text());
             }
@@ -128,12 +128,17 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                             String::from_utf16_lossy(&label[..length as usize])
                         };
                         FONTS.with_borrow_mut(|fonts| {
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                fonts.entry((dpi, family.clone()))
-                                && let Ok(font) =
+                            const LIMIT: usize = 64;
+                            let placeholder = family == "No matches" || family == "无匹配结果";
+                            if !placeholder && !fonts.contains_key(&(dpi, family.clone())) {
+                                if fonts.len() >= LIMIT {
+                                    fonts.clear();
+                                }
+                                if let Ok(font) =
                                     label_font(&family, &label[..length as usize], dpi)
-                            {
-                                entry.insert(font);
+                                {
+                                    fonts.insert((dpi, family.clone()), font);
+                                }
                             }
                             if let Some(font) = fonts.get(&(dpi, family)) {
                                 SelectObject(dc, font.0);
@@ -164,7 +169,7 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                     COLOR_BTNFACE
                 }),
             );
-            if !selected {
+            if !selected && !crate::settings::theme::contrast() {
                 SetDCBrushColor(
                     dc,
                     if crate::settings::theme::dark() {
