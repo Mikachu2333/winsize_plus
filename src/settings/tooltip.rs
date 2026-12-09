@@ -6,7 +6,8 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        UI::{Controls::*, WindowsAndMessaging::*},
+        Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+        UI::{Controls::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -52,7 +53,7 @@ impl HoverTip {
                 0,
                 (&info as *const TTTOOLINFOW) as isize,
             );
-            SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, 0, 600);
+            SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, 0, Self::px(owner, 320) as isize);
             Ok(result)
         }
     }
@@ -71,11 +72,16 @@ impl HoverTip {
             self.hide();
             return;
         };
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(old, _, _)| old == &text)
+        if let Some((old, old_point, _)) = &self.pending
+            && old == &text
         {
+            let moved = old_point.x != point.x || old_point.y != point.y;
+            if let Some(pending) = &mut self.pending {
+                pending.1 = point;
+            }
+            if self.shown && moved {
+                self.place(point);
+            }
             return;
         }
         self.hide();
@@ -91,17 +97,18 @@ impl HoverTip {
         if Instant::now() < *when {
             return;
         }
+        let point = *point;
         self.text = wide(text);
-        let position = ((point.x + 12) as u16 as u32) | (((point.y + 22) as u16 as u32) << 16);
         let info = self.info();
         unsafe {
+            SendMessageW(self.hwnd, TTM_SETMAXTIPWIDTH, 0, Self::px(self.owner, 320) as isize);
             SendMessageW(
                 self.hwnd,
                 TTM_UPDATETIPTEXTW,
                 0,
                 (&info as *const TTTOOLINFOW) as isize,
             );
-            SendMessageW(self.hwnd, TTM_TRACKPOSITION, 0, position as isize);
+            self.place(point);
             SendMessageW(
                 self.hwnd,
                 TTM_TRACKACTIVATE,
@@ -110,6 +117,42 @@ impl HoverTip {
             );
         }
         self.shown = true;
+    }
+    fn px(hwnd: HWND, value: i32) -> i32 {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+        (value * dpi + 48) / 96
+    }
+    fn place(&self, point: POINT) {
+        unsafe {
+            let dx = Self::px(self.owner, 16);
+            let dy = Self::px(self.owner, 24);
+            let mut x = point.x.saturating_add(dx);
+            let mut y = point.y.saturating_add(dy);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(
+                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) != 0
+            {
+                let margin = Self::px(self.owner, 24);
+                if y > monitor.rcWork.bottom.saturating_sub(margin) {
+                    y = point.y.saturating_sub(dy);
+                }
+                x = x.clamp(
+                    monitor.rcWork.left,
+                    monitor.rcWork.right.saturating_sub(margin).max(monitor.rcWork.left),
+                );
+                y = y.clamp(
+                    monitor.rcWork.top,
+                    monitor.rcWork.bottom.saturating_sub(margin).max(monitor.rcWork.top),
+                );
+            }
+            let position = (x as i16 as u16 as u32) | ((y as i16 as u16 as u32) << 16);
+            SendMessageW(self.hwnd, TTM_TRACKPOSITION, 0, position as isize);
+        }
     }
     pub fn hide(&mut self) {
         if self.shown {
@@ -130,7 +173,9 @@ impl HoverTip {
 impl Drop for HoverTip {
     fn drop(&mut self) {
         unsafe {
-            DestroyWindow(self.hwnd);
+            if IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
+            }
         }
     }
 }

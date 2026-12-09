@@ -50,17 +50,34 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                 .min(rect.right - rect.left)
                 .min(rect.bottom - rect.top)
                 .max(1);
-            let region = CreateRoundRectRgn(
-                rect.left,
-                rect.top,
-                rect.right + 1,
-                rect.bottom + 1,
-                diameter,
-                diameter,
-            );
-            if !region.is_null() {
-                ExtSelectClipRgn(dc, region, RGN_AND);
-                DeleteObject(region);
+            // ExtSelectClipRgn takes device coordinates. WM_PRINT offsets the DC, so a
+            // region built from rcItem would clip the status bar away entirely.
+            let mut device = [
+                POINT { x: 0, y: 0 },
+                POINT {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                POINT {
+                    x: rect.right + 1,
+                    y: rect.bottom + 1,
+                },
+                POINT { x: diameter, y: 0 },
+            ];
+            if LPtoDP(dc, device.as_mut_ptr(), 4) != 0 {
+                let radius = device[3].x.abs_diff(device[0].x) as i32;
+                let region = CreateRoundRectRgn(
+                    device[1].x,
+                    device[1].y,
+                    device[2].x,
+                    device[2].y,
+                    radius.max(1),
+                    radius.max(1),
+                );
+                if !region.is_null() {
+                    ExtSelectClipRgn(dc, region, RGN_AND);
+                    DeleteObject(region);
+                }
             }
             FillRect(dc, &rect, crate::settings::theme::notice());
             SetTextColor(dc, crate::settings::theme::notice_text());
@@ -79,24 +96,26 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
             FillRect(dc, &rect, crate::settings::theme::edge());
         } else if matches!(draw.CtlType, ODT_COMBOBOX | ODT_LISTBOX) {
             let selected = draw.itemState & ODS_SELECTED != 0;
-            FillRect(
-                dc,
-                &rect,
-                GetSysColorBrush(if selected {
-                    COLOR_HIGHLIGHT
-                } else {
-                    COLOR_WINDOW
-                }),
-            );
-            SetTextColor(
-                dc,
-                GetSysColor(if selected {
-                    COLOR_HIGHLIGHTTEXT
-                } else {
-                    COLOR_WINDOWTEXT
-                }),
-            );
-            if !selected && !crate::settings::theme::contrast() {
+            let contrast = crate::settings::theme::contrast();
+            if selected || contrast {
+                FillRect(
+                    dc,
+                    &rect,
+                    GetSysColorBrush(if selected {
+                        COLOR_HIGHLIGHT
+                    } else {
+                        COLOR_WINDOW
+                    }),
+                );
+                SetTextColor(
+                    dc,
+                    GetSysColor(if selected {
+                        COLOR_HIGHLIGHTTEXT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }),
+                );
+            } else {
                 FillRect(dc, &rect, crate::settings::theme::control());
                 SetTextColor(dc, crate::settings::theme::text());
             }
@@ -161,24 +180,16 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
             FillRect(dc, &rect, crate::settings::theme::surface());
             SelectObject(dc, GetStockObject(DC_BRUSH));
             SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(
-                dc,
-                GetSysColor(if selected {
-                    COLOR_HIGHLIGHT
-                } else {
-                    COLOR_BTNFACE
-                }),
-            );
-            if !selected && !crate::settings::theme::contrast() {
-                SetDCBrushColor(
-                    dc,
-                    if crate::settings::theme::dark() {
-                        0x303030
-                    } else {
-                        0xf5f5f5
-                    },
-                );
-            }
+            let tab_color = if selected {
+                GetSysColor(COLOR_HIGHLIGHT)
+            } else if crate::settings::theme::contrast() {
+                GetSysColor(COLOR_BTNFACE)
+            } else if crate::settings::theme::dark() {
+                0x303030
+            } else {
+                0xf5f5f5
+            };
+            SetDCBrushColor(dc, tab_color);
             RoundRect(
                 dc,
                 rect.left,

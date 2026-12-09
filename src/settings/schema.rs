@@ -497,12 +497,17 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
             section: String::new(),
             key: String::new(),
             label: cfg.tr("Live desktop preview", "实时桌面预览").into(),
-            hint: cfg
-                .tr(
-                    "Esc closes the preview. Region preview requires selecting a region below.",
-                    "Esc 关闭预览；分区预览还需选中下方的分区。",
-                )
-                .into(),
+            hint: match tab {
+                2 => cfg
+                    .tr(
+                        "Esc closes the preview. Region preview requires selecting a region below.",
+                        "Esc 关闭预览；分区预览还需选中下方的分区。",
+                    )
+                    .into(),
+                _ => cfg
+                    .tr("Esc closes the preview.", "Esc 关闭预览。")
+                    .into(),
+            },
             kind: Kind::Preview,
         });
         if tab >= 7 {
@@ -549,12 +554,7 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
             if *section == "crosshair" && key == "mode" {
                 continue;
             }
-            if !mapping
-                && ((key == "opacity" && !matches!(*section, "outline" | "mousecast" | "keycast"))
-                    || DEFAULTS
-                        .get(section)
-                        .and_then(|table| table.get(key))
-                        .is_none())
+            if !mapping && key == "opacity" && !matches!(*section, "outline" | "mousecast" | "keycast")
             {
                 continue;
             }
@@ -662,13 +662,18 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
     }
     if tab == 6 {
         fields.push(Field{section:String::new(),key:String::new(),label:cfg.tr("Click, scroll or drag after activation","激活后单击、滚动或拖动").into(),hint:cfg.tr("Click: choose regions. Wheel: cycle overlapping regions under the pointer, down for larger areas and up for smaller ones. Drag: move or resize; highlighted shared edges take priority when linked resizing is on. Esc cancels and restores a drag. The mouse switch controls all these actions.","单击选择分区；滚轮切换鼠标下的重叠分区，向下选更大区域，向上反向切换。拖动移动或缩放，启用联动时高亮共边优先。Esc 取消并恢复拖动。鼠标总开关控制上述操作。").into(),kind:Kind::Note});
-        fields.sort_by_key(|field| match group(field).0 {
-            "keyboard-activation" => 0,
-            "mouse-actions" => 1,
-            "activation-feedback" => 2,
-            "keys" => 3,
-            "commands" => 4,
-            _ => 5,
+        fields.sort_by_key(|field| {
+            if matches!(field.kind, Kind::Preview) {
+                return 0;
+            }
+            match group(field).0 {
+                "keyboard-activation" => 1,
+                "mouse-actions" => 2,
+                "activation-feedback" => 3,
+                "keys" => 4,
+                "commands" => 5,
+                _ => 6,
+            }
         });
     }
     fields
@@ -751,20 +756,18 @@ pub fn group(field: &Field) -> (&str, u8) {
     };
     (&field.section, part)
 }
-pub fn actions(cfg: &Config, presets_only: bool) -> Vec<(String, String)> {
+pub fn actions(cfg: &Config) -> Vec<(String, String)> {
     let mut values: Vec<_> = cfg
         .preset_names
         .values()
         .map(|name| (name.clone(), name.clone()))
         .collect();
     values.sort();
-    if !presets_only {
-        values.extend(config::ACTIONS.iter().map(|name| {
-            let name = config::standard_name(name);
-            let label = option(cfg, ChoiceContext::Action, &name);
-            (name, label)
-        }));
-    }
+    values.extend(config::ACTIONS.iter().map(|name| {
+        let name = config::standard_name(name);
+        let label = option(cfg, ChoiceContext::Action, &name);
+        (name, label)
+    }));
     values.insert(0, (String::new(), cfg.tr("Disabled", "停用").into()));
     values
 }

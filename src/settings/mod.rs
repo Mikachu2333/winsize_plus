@@ -680,8 +680,9 @@ impl Editor {
             if !self.search.matches.is_empty() {
                 send(self.search.list, LB_SETCURSEL, self.search.selected, 0);
                 let top = send(self.search.list, LB_GETTOPINDEX, 0, 0);
+                let visible = ((list_height - self.s(4)) / row).max(1) as isize;
                 if top > self.search.selected as isize
-                    || self.search.selected as isize >= top + rows as isize
+                    || self.search.selected as isize >= top + visible
                 {
                     send(self.search.list, LB_SETTOPINDEX, self.search.selected, 0);
                 }
@@ -1009,10 +1010,7 @@ impl Editor {
         if self.search.composing {
             return Ok(());
         }
-        if matches!(key, 13 | 38 | 40)
-            && self.search.query != caption(self.search.edit)
-            && !self.search.composing
-        {
+        if matches!(key, 13 | 38 | 40) && self.search.query != caption(self.search.edit) {
             unsafe {
                 KillTimer(self.window.0, SEARCH_TIMER);
             }
@@ -1224,7 +1222,14 @@ impl Editor {
         let is_combo = class == "COMBOBOX";
         let class = wide(class);
         let style = if is_edit && id != SEARCH_EDIT {
-            style | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32
+            // Single-line fields stay one line tall. Without ES_AUTOHSCROLL a long
+            // value wraps and the first line scrolls out of that fixed height.
+            let scroll = if style & (ES_MULTILINE as u32) == 0 {
+                ES_AUTOHSCROLL as u32
+            } else {
+                0
+            };
+            style | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | scroll
         } else if is_combo {
             (style & !3) | CBS_DROPDOWN as u32 | CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32
         } else {
@@ -1395,7 +1400,7 @@ impl Editor {
                         .collect()
                 };
                 // create() makes every combo box owner-drawn.
-                let style = CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL;
+                let style = WS_TABSTOP | WS_VSCROLL;
                 self.control(&mut row, index, 0, "COMBOBOX", "", style)?;
                 if matches!(row.field.kind, Kind::Font) {
                     unsafe {
@@ -1440,6 +1445,7 @@ impl Editor {
                     }
                     let hint = shortcut_caption(&key, false, self.cfg.zh);
                     self.control(&mut row, index, 7, "STATIC", &hint, SS_LEFT)?;
+                    send(row.c(7), WM_SETFONT, self.hint_font.0 as usize, 0);
                 }
                 self.control(
                     &mut row,
@@ -1485,14 +1491,14 @@ impl Editor {
                         self.cfg.tr("Preview this region", "预览此分区"),
                         BS_PUSHBUTTON as u32 | WS_TABSTOP,
                     )?;
-                    row.options = schema::actions(&self.cfg, false);
+                    row.options = schema::actions(&self.cfg);
                     self.control(
                         &mut row,
                         index,
                         0,
                         "COMBOBOX",
                         "",
-                        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+                        CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32 | WS_VSCROLL | WS_TABSTOP,
                     )?;
                     populate(
                         row.c(0),
@@ -1580,8 +1586,7 @@ impl Editor {
                     3,
                     "COMBOBOX",
                     "",
-                    CBS_DROPDOWNLIST as u32
-                        | CBS_OWNERDRAWFIXED as u32
+                    CBS_OWNERDRAWFIXED as u32
                         | CBS_HASSTRINGS as u32
                         | WS_VSCROLL
                         | WS_TABSTOP,
@@ -1832,7 +1837,18 @@ impl Editor {
         let font_width =
             (text_width("中文中文中文中文中文中文中文中文", &self.font) + self.s(30)).min(width);
         let number_width = (text_width("0000", &self.font) + self.s(16)).min(width);
-        let button_width = self.s(68).min(width);
+        let button_width = [
+            self.cfg.tr("Delete", "删除"),
+            self.cfg.tr("Add", "添加"),
+            self.cfg.tr("Remove", "删除"),
+            self.cfg.tr("Up", "上移"),
+            self.cfg.tr("Down", "下移"),
+        ]
+        .into_iter()
+        .map(|label| text_width(label, &self.font) + self.s(24))
+        .max()
+        .unwrap_or(self.s(68))
+        .clamp(self.s(48), width);
         let name_width = combo_width;
         let expression_width = (combo_width * 2).min(width);
         let mut y = padding;
@@ -1981,7 +1997,15 @@ impl Editor {
                     let color_width = (combo_width + self.s(80)).min(width);
                     place(row.c(0), padding, y - self.scroll[1], color_width, h);
                     y += h + gap;
-                    let unit = number_width + self.s(28);
+                    let label_width = ["R", "G", "B", "A"]
+                        .into_iter()
+                        .take(channels.count())
+                        .map(|label| text_width(label, &self.font))
+                        .max()
+                        .unwrap_or(self.s(12))
+                        .max(self.s(12));
+                    let channel_gap = self.s(6);
+                    let unit = label_width + channel_gap + number_width;
                     let columns = (width / unit).clamp(1, channels.count() as i32) as usize;
                     for channel in 0..channels.count() {
                         let x = padding + (channel % columns) as i32 * unit;
@@ -1990,16 +2014,28 @@ impl Editor {
                             row.c(channel + 7),
                             x,
                             top + (h - self.font.height()) / 2,
-                            self.s(18),
+                            label_width,
                             self.font.height(),
                         );
-                        place(row.c(channel + 3), x + self.s(20), top, number_width, h);
+                        place(
+                            row.c(channel + 3),
+                            x + label_width + channel_gap,
+                            top,
+                            number_width,
+                            h,
+                        );
                     }
                     y += channels.count().div_ceil(columns) as i32 * (h + gap) - gap;
                 }
                 Kind::Fallbacks => {
                     let list_width = (combo_width * 2).min(width);
                     place(row.c(0), padding, y - self.scroll[1], list_width, h * 3);
+                    send(
+                        row.c(0),
+                        LB_SETITEMHEIGHT,
+                        0,
+                        (self.font.height() + self.s(8)) as isize,
+                    );
                     y += h * 3 + gap;
                     place(row.c(3), padding, y - self.scroll[1], font_width, h * 10);
                     send(
@@ -2046,7 +2082,9 @@ impl Editor {
                     y += h;
                 }
                 Kind::Add | Kind::OpenConfig => {
-                    place(row.c(0), padding, y - self.scroll[1], combo_width, h);
+                    let label_width =
+                        (text_width(&caption(row.c(0)), &self.font) + self.s(24)).clamp(self.s(68), width);
+                    place(row.c(0), padding, y - self.scroll[1], label_width, h);
                     y += h;
                 }
                 Kind::Text => {
@@ -2157,7 +2195,7 @@ impl Editor {
             GetClientRect(self.panes[1], &mut rect);
         }
         if adjusted || rect.right != initial_right_width {
-            self.layout()?;
+            return self.layout();
         }
         if self.materialize_visible()? {
             return self.layout();
@@ -2342,7 +2380,9 @@ impl Editor {
             let mut child = GetWindow(self.panes[pane], GW_CHILD);
             let mut batch = BeginDeferWindowPos(64);
             while !child.is_null() {
-                if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                    || GetDlgCtrlID(child) == 99
+                {
                     child = GetWindow(child, GW_HWNDNEXT);
                     continue;
                 }
@@ -2555,6 +2595,7 @@ impl Editor {
         // when merging concurrent file changes alters the effective settings.
         let preview_changed = cfg != self.cfg;
         self.apply_config(cfg)?;
+        let mut reflow = false;
         for row in &mut self.rows {
             if matches!(row.field.kind, Kind::Mapping) && !row.c(3).is_null() {
                 let name = caption(row.c(3)).trim().to_owned();
@@ -2567,12 +2608,17 @@ impl Editor {
                     row.field.key = name.clone();
                     row.field.label = name.clone();
                     set_text(row.c(1), &name);
+                    reflow = true;
                 }
             }
         }
         for &index in &self.dirty {
-            if let Some(row) = self.rows.get(index) {
+            if let Some(row) = self.rows.get(index)
+                && !row.c(12).is_null()
+                && !caption(row.c(12)).is_empty()
+            {
                 set_text(row.c(12), "");
+                reflow = true;
             }
         }
         self.dirty.clear();
@@ -2586,6 +2632,9 @@ impl Editor {
             self.update_values();
             if preview_changed && self.tab != 0 && self.tab != 4 {
                 self.render()?;
+            }
+            if reflow {
+                self.layout()?;
             }
         }
         Ok(())
@@ -2819,7 +2868,7 @@ impl Editor {
             if !matches!(row.field.kind, Kind::Mapping) || row.field.section == "presets" {
                 continue;
             }
-            let options = schema::actions(&self.cfg, false);
+            let options = schema::actions(&self.cfg);
             if row.options != options {
                 let selected = self
                     .doc
@@ -3376,7 +3425,7 @@ impl Editor {
                     send(
                         *handle,
                         WM_SETFONT,
-                        if matches!(slot, 2 | 12) {
+                        if matches!(slot, 2 | 12) || (slot == 7 && row.field.section == "keys") {
                             self.hint_font.0
                         } else {
                             self.font.0
@@ -3529,7 +3578,17 @@ impl Editor {
             }
             hit & 0xffff
         } else if item < 0 {
-            send(control, CB_GETCURSEL, 0, 0)
+            let text = caption(control);
+            let mut bounds = RECT::default();
+            unsafe {
+                GetClientRect(control, &mut bounds);
+            }
+            if let Ok(point) = desktop::cursor() {
+                let overflow = text_width(&text, &self.font) > bounds.right - self.s(30);
+                self.tooltip
+                    .hover((!text.is_empty() && overflow).then_some(text), point);
+            }
+            return;
         } else {
             item
         };
@@ -3598,7 +3657,8 @@ fn shortcut_caption(name: &str, captured: bool, zh: bool) -> String {
 }
 fn populate(hwnd: HWND, options: &[(String, String)], selected: &str, height: i32) {
     crate::settings::combo::populate(hwnd, options, selected);
-    send(hwnd, CB_SETITEMHEIGHT, usize::MAX, height as isize);
+    // Index 0 is a dropdown row. The closed selection height is owned by layout();
+    // setting it here makes the box taller than the row and covers the control below.
     send(hwnd, CB_SETITEMHEIGHT, 0, height as isize);
 }
 fn rename_entry(table: &mut toml_edit::Table, old: &str, new: &str) {
@@ -3745,6 +3805,11 @@ fn size_dropdown(root: HWND, combo: HWND, position: &mut WINDOWPOS) {
         position.y = position.y.clamp(
             monitor.rcWork.top,
             (monitor.rcWork.bottom - position.cy).max(monitor.rcWork.top),
+        );
+        let width = position.cx.max(control.right - control.left).max(1);
+        position.x = position.x.clamp(
+            monitor.rcWork.left,
+            (monitor.rcWork.right - width).max(monitor.rcWork.left),
         );
         position.flags &= !(SWP_NOSIZE | SWP_NOMOVE);
     }
@@ -4010,8 +4075,10 @@ unsafe extern "system" fn control_proc(
         if class.eq_ignore_ascii_case("edit")
             && matches!(
                 message,
-                WM_SETTEXT | WM_SETFONT | WM_CHAR | EM_REPLACESEL | WM_PASTE
-            )
+                WM_SETTEXT | WM_SETFONT | WM_CHAR | EM_REPLACESEL | WM_PASTE | WM_CUT
+                    | WM_UNDO | WM_CLEAR
+                    | WM_KEYDOWN
+            ) && (message != WM_KEYDOWN || matches!(wp, 0x08 | 0x2e))
         {
             let result = DefSubclassProc(hwnd, message, wp, lp);
             PostMessageW(hwnd, EDIT_LAYOUT, 0, 0);
@@ -4019,14 +4086,25 @@ unsafe extern "system" fn control_proc(
         }
         if message == WM_MOUSEMOVE {
             let combo = GetPropW(hwnd, w!("OwnerCombo"));
-            if class.eq_ignore_ascii_case("combobox") || !combo.is_null() {
+            let mut target = hwnd;
+            if class.eq_ignore_ascii_case("edit") {
+                let parent = GetParent(hwnd);
+                let mut parent_class = [0u16; 32];
+                let parent_len = GetClassNameW(parent, parent_class.as_mut_ptr(), 32);
+                if String::from_utf16_lossy(&parent_class[..parent_len.max(0) as usize])
+                    .eq_ignore_ascii_case("combobox")
+                {
+                    target = parent;
+                }
+            }
+            if class.eq_ignore_ascii_case("combobox") || !combo.is_null() || target != hwnd {
                 let item = if combo.is_null() {
                     -1
                 } else {
                     let item = send(hwnd, LB_ITEMFROMPOINT, 0, lp);
                     if item >> 16 != 0 { -2 } else { item & 0xffff }
                 };
-                PostMessageW(root as HWND, HOVER, hwnd as usize, item);
+                PostMessageW(root as HWND, HOVER, target as usize, item);
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -4158,13 +4236,14 @@ unsafe extern "system" fn pane_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 FillRect(wp as HDC, &rect, crate::settings::theme::surface());
                 if !GetPropW(hwnd, w!("SearchMatch")).is_null() {
                     let coord = |name| GetPropW(hwnd, name) as usize as i32;
+                    let radius = (8 * GetDpiForWindow(hwnd).max(96) / 96).max(1) as i32;
                     let region = CreateRoundRectRgn(
                         coord(w!("SearchLeft")),
                         coord(w!("SearchTop")),
                         coord(w!("SearchRight")),
                         coord(w!("SearchBottom")),
-                        8,
-                        8,
+                        radius,
+                        radius,
                     );
                     if !region.is_null() {
                         SetDCBrushColor(wp as HDC, GetSysColor(COLOR_HIGHLIGHT));
@@ -4582,6 +4661,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         ACTIVATE_PREVIEW => {
             with_editor(|editor| {
                 unsafe { RemovePropW(hwnd, w!("PreviewActivationPending")) };
+                if !unsafe { GetPropW(hwnd, w!("PreviewSuspended")) }.is_null() {
+                    editor.tooltip.hide();
+                }
                 editor.render()
             });
             0
