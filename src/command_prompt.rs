@@ -1,7 +1,7 @@
 use crate::fonts::Font;
 use crate::{config::Config, desktop, input, layout::Layout};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::{NonNull, null, null_mut},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -171,6 +171,15 @@ impl Prompt {
                 GWL_EXSTYLE,
                 (original_ex_style as u32 & !(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) as i32,
             );
+            SetWindowPos(
+                window,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             let display = desktop::bounds(target)
                 .ok()
                 .and_then(|(_, rect)| {
@@ -265,9 +274,15 @@ impl Prompt {
             ShowWindow(window, SW_SHOW);
             if SetForegroundWindow(window) == 0 {
                 // A consumed global shortcut can leave the last input with another
-                // application. Share its foreground input queue only for activation.
+                // application. Share its foreground input queue only when responsive.
                 let current_thread = GetCurrentThreadId();
-                let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+                let foreground = GetForegroundWindow();
+                let foreground_thread = if !foreground.is_null() && IsHungAppWindow(foreground) == 0
+                {
+                    GetWindowThreadProcessId(foreground, null_mut())
+                } else {
+                    0
+                };
                 if foreground_thread != 0
                     && foreground_thread != current_thread
                     && AttachThreadInput(current_thread, foreground_thread, 1) != 0
@@ -313,29 +328,52 @@ impl Drop for Prompt {
             }
             SetWindowLongW(self.window, GWL_STYLE, self.original_style);
             SetWindowLongW(self.window, GWL_EXSTYLE, self.original_ex_style);
+            SetWindowPos(
+                self.window,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             ShowWindow(self.window, SW_HIDE);
             drop(Box::from_raw(self.appearance.as_ptr()));
         }
     }
 }
+fn scale_dpi(value: i32, dpi: i32) -> i32 {
+    (value * dpi + 48) / 96
+}
+pub(crate) fn window_height(font_height: i32, dpi: i32) -> i32 {
+    let line = font_height.max(scale_dpi(18, dpi));
+    line * 4 + scale_dpi(60, dpi)
+}
 fn layout(hwnd: HWND, style: &Appearance) {
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let padding = 12 * dpi / 96;
+        let padding = scale_dpi(12, dpi);
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
-        let line = style.font.height().max(18 * dpi / 96);
+        let line = style.font.height().max(scale_dpi(18, dpi));
         let width = (rect.right - 2 * padding).max(1);
-        MoveWindow(GetDlgItem(hwnd, 3), padding, padding, width, line + 4, 1);
+        MoveWindow(
+            GetDlgItem(hwnd, 3),
+            padding,
+            padding,
+            width,
+            line + scale_dpi(4, dpi),
+            1,
+        );
         MoveWindow(
             GetDlgItem(hwnd, 1),
             padding,
-            padding + line + 12,
+            padding + line + scale_dpi(12, dpi),
             width,
-            line + 12,
+            line + scale_dpi(12, dpi),
             1,
         );
-        let top = padding + line * 2 + 36;
+        let top = padding + line * 2 + scale_dpi(36, dpi);
         let status = GetDlgItem(hwnd, 2);
         MoveWindow(
             status,
@@ -439,7 +477,29 @@ unsafe extern "system" fn window_proc(
             return result;
         }
         if message == WM_MOUSEWHEEL {
-            return SendMessageW(GetDlgItem(hwnd, 2), message, wp, lp);
+            thread_local! { static FORWARDING: Cell<bool> = const { Cell::new(false) }; }
+            if FORWARDING.with(Cell::get) {
+                return 0;
+            }
+            let status = GetDlgItem(hwnd, 2);
+            const MK_SHIFT: u32 = 0x0004;
+            const MK_CONTROL: u32 = 0x0008;
+            let modifiers = (wp & 0xffff) as u32;
+            let scrollable = !status.is_null()
+                && GetWindowLongW(status, GWL_STYLE) as u32 & WS_VSCROLL != 0
+                && modifiers & (MK_CONTROL | MK_SHIFT) == 0;
+            if scrollable {
+                struct Guard;
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        FORWARDING.with(|active| active.set(false));
+                    }
+                }
+                FORWARDING.with(|active| active.set(true));
+                let _guard = Guard;
+                return SendMessageW(status, message, wp, lp);
+            }
+            return 0;
         }
         if message == WM_CLOSE {
             input::prompt_event(hwnd, false);
@@ -526,6 +586,10 @@ unsafe extern "system" fn window_proc(
                             SWP_NOACTIVATE | SWP_NOZORDER,
                         );
                     }
+                    if let Ok(s) = state.try_borrow() {
+                        layout(hwnd, &s);
+                    }
+                    sync_frame(hwnd);
                     return 0;
                 }
                 WM_THEMECHANGED | WM_SETTINGCHANGE => {
@@ -570,6 +634,7 @@ unsafe extern "system" fn edit_proc(
                 return 0;
             }
             WM_CHAR if matches!(wp, 13 | 27) => return 0,
+            WM_SYSCHAR if matches!(wp, 13 | 27 | 32) => return 0,
             WM_SYSCHAR => return DefSubclassProc(hwnd, WM_CHAR, wp, lp),
             WM_NCDESTROY => {
                 RemovePropW(hwnd, w!("Composing"));
@@ -789,6 +854,21 @@ mod tests {
         assert!(parse("0|broken|100sw|50sh", &cfg).is_err());
         assert!(parse("does not exist", &cfg).is_err());
         assert!(matches!(parse("pin",&cfg).unwrap(), Command::Action(a) if a == "top"));
+    }
+    #[test]
+    fn prompt_height_fits_status_box_at_small_fonts_and_high_dpi() {
+        for dpi in [96, 144, 192, 288] {
+            for font_height in [11, 16, 24, 36] {
+                let padding = scale_dpi(12, dpi);
+                let line = font_height.max(scale_dpi(18, dpi));
+                let top = padding + line * 2 + scale_dpi(36, dpi);
+                let height = window_height(font_height, dpi);
+                assert!(
+                    height - top - padding >= line * 2,
+                    "dpi={dpi} font_height={font_height} height={height} top={top}"
+                );
+            }
+        }
     }
     #[test]
     #[ignore = "opens a temporary native command edit to verify Unicode, editing and IME confirmation"]

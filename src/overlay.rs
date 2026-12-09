@@ -503,7 +503,6 @@ impl Overlay {
     }
     pub(crate) fn command_surface(&mut self, cfg: &Config) -> Result<HWND, String> {
         let screen = desktop::screen(desktop::cursor()?, 0)?;
-        self.tip_on(" ", cfg, screen.clone())?;
         let font = Font::new(
             &cfg.font,
             cfg.font_size,
@@ -511,27 +510,35 @@ impl Overlay {
             cfg.font_bold,
             cfg.font_italic,
         )?;
-        let width = scale(680, screen.dpi).min(screen.work.width);
-        let height = (font.height() * 4 + scale(42, screen.dpi)).min(screen.work.height);
-        let rect = Rect {
-            x: screen.work.x + (screen.work.width - width) / 2,
-            y: screen.work.y + screen.work.height - height - scale(6, screen.dpi),
-            width,
-            height,
-        };
-        let radius = scale(12, screen.dpi);
-        self.tip.round(width, height, radius)?;
-        self.shadow.round(width, height, radius)?;
-        self.shadow.show(Rect {
-            y: rect.y + scale(3, screen.dpi),
-            ..rect
-        });
-        self.tip.show(rect);
-        crate::input::tip_scrollable(false, 0);
-        unsafe {
-            check(SetPropW(self.tip.0, w!("CommandShadow"), self.shadow.0))?;
+        self.tip_on(" ", cfg, screen.clone())?;
+        let setup = (|| -> Result<HWND, String> {
+            let width = scale(680, screen.dpi).min(screen.work.width);
+            let height =
+                crate::command_prompt::window_height(font.height(), screen.dpi).min(screen.work.height);
+            let rect = Rect {
+                x: screen.work.x + (screen.work.width - width) / 2,
+                y: screen.work.y + screen.work.height - height - scale(6, screen.dpi),
+                width,
+                height,
+            };
+            let radius = scale(12, screen.dpi);
+            self.tip.round(width, height, radius)?;
+            self.shadow.round(width, height, radius)?;
+            self.shadow.show(Rect {
+                y: rect.y + scale(3, screen.dpi),
+                ..rect
+            });
+            self.tip.show(rect);
+            crate::input::tip_scrollable(false, 0);
+            unsafe {
+                check(SetPropW(self.tip.0, w!("CommandShadow"), self.shadow.0))?;
+            }
+            Ok(self.tip.0)
+        })();
+        if setup.is_err() {
+            self.hide_tip();
         }
-        Ok(self.tip.0)
+        setup
     }
     fn tip_on(&mut self, text: &str, cfg: &Config, screen: Display) -> Result<(), String> {
         self.tip_text = text.to_owned();
