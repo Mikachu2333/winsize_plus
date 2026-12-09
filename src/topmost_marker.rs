@@ -35,6 +35,7 @@ thread_local! {
     static RECEIVER: Cell<HWND> = const { Cell::new(null_mut()) };
     static QUEUED: Cell<bool> = const { Cell::new(false) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static HAS_BADGES: Cell<bool> = const { Cell::new(false) };
     static INCOMING: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -125,12 +126,15 @@ unsafe extern "system" fn event(
     if marked {
         incoming(target);
     }
-    if marked || matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_REORDER) {
+    if marked
+        || (HAS_BADGES.get() && matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_REORDER))
+    {
         RECEIVER.with(|receiver| {
-            if !receiver.get().is_null() && !QUEUED.replace(true) {
-                unsafe {
-                    PostMessageW(receiver.get(), REFRESH, 0, 0);
-                }
+            if !receiver.get().is_null()
+                && !QUEUED.replace(true)
+                && unsafe { PostMessageW(receiver.get(), REFRESH, 0, 0) } == 0
+            {
+                QUEUED.set(false);
             }
         });
     }
@@ -152,6 +156,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_ERASEBKGND => 1,
         WM_DPICHANGED => 0,
+        WM_NCDESTROY => {
+            unsafe {
+                RemovePropW(hwnd, FONT);
+                RemovePropW(hwnd, LETTER);
+                DefWindowProcW(hwnd, message, wp, lp)
+            }
+        }
         WM_PAINT => {
             // SAFETY: painting uses live window properties and restores the selected font.
             unsafe {
@@ -273,16 +284,18 @@ impl Badge {
                 if self.position.take().is_some() {
                     ShowWindow(self.window.0, SW_HIDE);
                 }
+                self.blocked_order = None;
                 return Ok(true);
             }
             let frame = desktop::bounds(target)?.1;
             if frame.width <= 0 || frame.height <= 0 {
                 ShowWindow(self.window.0, SW_HIDE);
                 self.position = None;
+                self.blocked_order = None;
                 return Ok(true);
             }
             let position = position(frame, style);
-            let mut anchor = GetWindow(target, GW_HWNDPREV);
+            let anchor = GetWindow(target, GW_HWNDPREV);
             let order = (anchor, GetWindow(self.window.0, GW_HWNDPREV));
             if self.position == Some(position)
                 && (anchor == self.window.0 || self.blocked_order == Some(order))
@@ -290,13 +303,30 @@ impl Badge {
                 return Ok(true);
             }
             let keep_order = anchor == self.window.0 || self.blocked_order == Some(order);
-            if anchor == self.window.0 {
-                anchor = GetWindow(self.window.0, GW_HWNDPREV);
+            let mut occluded = false;
+            if !keep_order {
+                let mut below = GetWindow(target, GW_HWNDNEXT);
+                for _ in 0..64 {
+                    if below.is_null() {
+                        break;
+                    }
+                    if below == self.window.0 {
+                        occluded = true;
+                        break;
+                    }
+                    below = GetWindow(below, GW_HWNDNEXT);
+                }
             }
             let blocked = place_badge(|fallback| {
+                // If UIPI blocks inserting after an elevated anchor above target, raise
+                // to HWND_TOPMOST when occluded behind target so the badge stays visible.
+                let raise_topmost = fallback && occluded;
+                let no_zorder = keep_order || (fallback && !raise_topmost);
                 if SetWindowPos(
                     self.window.0,
-                    if keep_order || fallback {
+                    if raise_topmost {
+                        HWND_TOPMOST
+                    } else if no_zorder {
                         null_mut()
                     } else {
                         anchor
@@ -309,11 +339,7 @@ impl Badge {
                         | SWP_NOOWNERZORDER
                         | SWP_SHOWWINDOW
                         | SWP_NOSENDCHANGING
-                        | if keep_order || fallback {
-                            SWP_NOZORDER
-                        } else {
-                            0
-                        },
+                        | if no_zorder { SWP_NOZORDER } else { 0 },
                 ) != 0
                 {
                     Ok(())
@@ -358,6 +384,7 @@ impl Drop for Markers {
             RECEIVER.set(null_mut());
             QUEUED.set(false);
             DIRTY.set(false);
+            HAS_BADGES.set(false);
             INCOMING.with_borrow_mut(Vec::clear);
         }
     }
@@ -367,13 +394,14 @@ impl Markers {
         // SAFETY: callbacks and their receiver stay on this thread until the hooks are removed.
         unsafe {
             let instance = GetModuleHandleW(null());
-            let class = WNDCLASSW {
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 lpszClassName: CLASS,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(err());
             }
             let receiver = CreateWindowExW(
@@ -420,8 +448,12 @@ impl Markers {
         }
     }
     fn listen(&mut self) -> Result<(), String> {
+        // Subscribe only to narrow event ranges that affect window geometry/visibility/Z-order
+        // and skip our own process's high-frequency overlay updates.
         for (first, last) in [
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         ] {
             let hook = unsafe {
@@ -432,7 +464,7 @@ impl Markers {
                     Some(event),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 )
             };
             if hook.is_null() {
@@ -444,8 +476,10 @@ impl Markers {
     }
     pub fn new(cfg: &Config) -> Result<Self, String> {
         let mut markers = Self::start(cfg)?;
-        markers.discover()?;
-        markers.poll()?;
+        if markers.style.enabled {
+            markers.discover()?;
+            markers.poll()?;
+        }
         Ok(markers)
     }
     fn discover(&mut self) -> Result<(), String> {
@@ -475,15 +509,18 @@ impl Markers {
             self.font = font;
             self.style = cfg.topmost_marker.clone();
             if !self.style.enabled {
+                HAS_BADGES.set(false);
                 for hook in self.hooks.drain(..) {
                     unsafe {
                         UnhookWinEvent(hook);
                     }
                 }
-            } else if self.hooks.is_empty() {
-                self.listen()?;
+            } else {
+                if self.hooks.is_empty() {
+                    self.listen()?;
+                }
+                self.discover()?;
             }
-            self.discover()?;
         }
         let next = letter(cfg);
         if self.letter != next {
@@ -498,28 +535,41 @@ impl Markers {
         }
         let targets = INCOMING.with_borrow_mut(std::mem::take);
         if !self.style.enabled {
+            HAS_BADGES.set(false);
             return Ok(());
         }
+        let mut error = None;
         for target in targets {
             if !target.is_null()
                 && unsafe { IsWindow(target) != 0 && !GetPropW(target, MANAGED).is_null() }
             {
-                if !desktop::topmost(target)? {
-                    unsafe {
+                match desktop::topmost(target) {
+                    Ok(false) => unsafe {
                         RemovePropW(target, MANAGED);
+                    },
+                    Ok(true) => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.badges.entry(target)
+                        {
+                            match Badge::new(
+                                self.font.as_ref().unwrap(),
+                                self.letter,
+                                self.style.size,
+                            ) {
+                                Ok(badge) => {
+                                    entry.insert(badge);
+                                }
+                                Err(problem) => error = Some(problem),
+                            }
+                        }
                     }
-                } else if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.badges.entry(target)
-                {
-                    entry.insert(Badge::new(
-                        self.font.as_ref().unwrap(),
-                        self.letter,
-                        self.style.size,
-                    )?);
+                    // Target destroyed between IsWindow and GetWindowLongW: skip without
+                    // dropping the remaining incoming targets or skipping badge syncs.
+                    Err(_) if unsafe { IsWindow(target) == 0 } => {}
+                    Err(problem) => error = Some(problem),
                 }
             }
         }
-        let mut error = None;
         self.badges.retain(
             |&target, badge| match badge.sync(target, self.letter, &self.style) {
                 Ok(keep) => keep,
@@ -537,6 +587,7 @@ impl Markers {
                 }
             },
         );
+        HAS_BADGES.set(!self.badges.is_empty());
         error.map_or(Ok(()), Err)
     }
 }

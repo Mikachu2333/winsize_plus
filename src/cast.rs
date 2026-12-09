@@ -195,6 +195,7 @@ impl Visuals {
     }
     pub fn clear_keys(&mut self) {
         self.keys.clear();
+        self.next = None;
     }
     pub fn clear_mouse(&mut self) {
         self.mouse.clear();

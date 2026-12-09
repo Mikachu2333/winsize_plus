@@ -953,7 +953,9 @@ impl App {
     fn deadlines(&mut self) -> Result<(), String> {
         input::operation_pending(self.operations.pending());
         self.operations.poll()?;
-        self.topmost.poll()?;
+        // One marker failure must not skip casts, preview ticks, or a pending reload.
+        // poll() has already synced every other badge.
+        let marker_error = self.topmost.poll().err();
         let now = Instant::now();
         if self.selection_paint.is_some_and(|when| now >= when) {
             self.flush_selection_paint()?;
@@ -992,7 +994,7 @@ impl App {
             self.reload = None;
             self.load(true)?
         }
-        Ok(())
+        marker_error.map_or(Ok(()), Err)
     }
     fn timeout(&self) -> u32 {
         [

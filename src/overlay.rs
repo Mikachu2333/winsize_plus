@@ -171,9 +171,12 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     ..Default::default()
                 };
                 if GetScrollInfo(hwnd, SB_VERT, &mut info) != 0 {
+                    let dpi =
+                        windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+                    let step = scale(40, dpi);
                     let position = match (wp & 0xffff) as i32 {
-                        SB_LINEUP => info.nPos.saturating_sub(40),
-                        SB_LINEDOWN => info.nPos.saturating_add(40),
+                        SB_LINEUP => info.nPos.saturating_sub(step),
+                        SB_LINEDOWN => info.nPos.saturating_add(step),
                         SB_PAGEUP => info.nPos.saturating_sub(info.nPage as i32),
                         SB_PAGEDOWN => info.nPos.saturating_add(info.nPage as i32),
                         SB_TOP => 0,
@@ -187,7 +190,8 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             WM_MOUSEWHEEL => {
                 let current = GetPropW(hwnd, w!("TextOffset")) as usize as i32;
-                let delta = (wp >> 16) as i16 as i32;
+                let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+                let delta = scale((wp >> 16) as i16 as i32, dpi);
                 set_tip_offset(hwnd, current.saturating_sub(delta));
                 0
             }
@@ -330,17 +334,23 @@ impl Panel {
         }
     }
     pub(crate) fn show(&self, rect: Rect) {
-        if self.1.get() == Some(rect) {
+        self.show_with_order(rect, false);
+    }
+    fn show_topmost(&self, rect: Rect) {
+        self.show_with_order(rect, true);
+    }
+    fn show_with_order(&self, rect: Rect, raise: bool) {
+        if !raise && self.1.get() == Some(rect) {
             return;
         }
         unsafe {
             if rect.width > 0 && rect.height > 0 {
-                let z_order = if self.1.get().is_some() {
+                let z_order = if !raise && self.1.get().is_some() {
                     SWP_NOZORDER
                 } else {
                     0
                 };
-                SetWindowPos(
+                if SetWindowPos(
                     self.0,
                     HWND_TOPMOST,
                     rect.x,
@@ -352,8 +362,10 @@ impl Panel {
                         | SWP_NOOWNERZORDER
                         | SWP_NOSENDCHANGING
                         | z_order,
-                );
-                self.1.set(Some(rect));
+                ) != 0
+                {
+                    self.1.set(Some(rect));
+                }
             } else {
                 self.hide();
             }
@@ -418,6 +430,7 @@ pub struct Overlay {
     tip_text: String,
     tip_display: Option<Display>,
     tip_epoch: u64,
+    tip_dark: bool,
     segments: Vec<Panel>,
     mode: u8,
     last_monitor: HMONITOR,
@@ -448,7 +461,8 @@ impl Overlay {
     pub fn new() -> Result<Self, String> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            let cls = WNDCLASSW {
+            let cls = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(paint),
                 hInstance: instance,
                 hIcon: LoadIconW(instance, APP_ICON),
@@ -458,7 +472,7 @@ impl Overlay {
                 lpszClassName: CLASS,
                 ..Default::default()
             };
-            if RegisterClassW(&cls) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            if RegisterClassExW(&cls) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(err());
             }
             let tip = Panel::new()?;
@@ -470,6 +484,7 @@ impl Overlay {
                 tip_text: String::new(),
                 tip_display: None,
                 tip_epoch: desktop::display_epoch(),
+                tip_dark: false,
                 segments: Vec::new(),
                 mode: 0,
                 last_monitor: null_mut(),
@@ -662,11 +677,11 @@ impl Overlay {
                 crate::colors::SHADOW_LIGHT_ALPHA
             },
         );
-        self.shadow.show(Rect {
+        self.shadow.show_topmost(Rect {
             y: rect.y + scale(3, dpi),
             ..rect
         });
-        self.tip.show(rect);
+        self.tip.show_topmost(rect);
         // A new buffer has no preserved pixels when Windows resizes an existing popup.
         // Invalidate after resizing so even newly exposed or retained edges are rendered.
         unsafe {
@@ -676,6 +691,7 @@ impl Overlay {
         crate::input::tip_scrollable(self.scroll_limit > 0, self.tip.0 as usize);
         self.tip_display = Some(screen);
         self.tip_epoch = desktop::display_epoch();
+        self.tip_dark = index == 2;
         Ok(())
     }
     fn refresh_tip(&mut self, cfg: &Config) -> Result<(), String> {
@@ -687,7 +703,10 @@ impl Overlay {
         if self.tip.1.get().is_none() {
             return Ok(());
         }
+        let resolved_dark =
+            cfg.theme == "dark" || (cfg.theme == "system" && dark());
         if self.tip_epoch == desktop::display_epoch()
+            && self.tip_dark == resolved_dark
             && self.tip_display.as_ref().is_some_and(|d| {
                 d.dpi
                     == unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.tip.0) } as i32
@@ -697,9 +716,11 @@ impl Overlay {
         }
         let screen =
             desktop::display(unsafe { MonitorFromWindow(self.tip.0, MONITOR_DEFAULTTONEAREST) })?;
-        if self.tip_display.as_ref().is_some_and(|old| {
-            old.dpi == screen.dpi && old.work == screen.work && old.number == screen.number
-        }) {
+        if self.tip_dark == resolved_dark
+            && self.tip_display.as_ref().is_some_and(|old| {
+                old.dpi == screen.dpi && old.work == screen.work && old.number == screen.number
+            })
+        {
             self.tip_epoch = desktop::display_epoch();
             return Ok(());
         }
@@ -743,12 +764,13 @@ impl Overlay {
         }
         for (index, panel) in self.segments.iter().enumerate() {
             let line = cfg.lines[index];
-            panel.style(line.color, line.opacity);
             unsafe {
                 let key = line.color ^ 0x00ffffff;
+                SetWindowLongPtrW(panel.0, GWLP_USERDATA, line.color as isize);
                 SetPropW(panel.0, w!("ColorKey"), key as usize as HANDLE);
                 SetPropW(panel.0, w!("Axis"), (index + 1) as HANDLE);
                 SetLayeredWindowAttributes(panel.0, key, line.opacity, LWA_ALPHA | LWA_COLORKEY);
+                InvalidateRect(panel.0, null(), 0);
             }
             if mode & (1 << index) == 0 {
                 panel.hide()
@@ -897,9 +919,19 @@ impl Label {
         cfg: &Config,
     ) -> Result<(), String> {
         let image = crate::label_text::render(caption, region.width, dpi, color, cfg)?;
+        let bounds = desktop::screen(
+            POINT {
+                x: region.x + region.width / 2,
+                y: region.y + region.height / 2,
+            },
+            0,
+        )
+        .map_or_else(|_| desktop::desktop(), |d| d.full);
+        let max_x = bounds.x.saturating_add(bounds.width).saturating_sub(image.width).max(bounds.x);
+        let max_y = bounds.y.saturating_add(bounds.height).saturating_sub(image.height).max(bounds.y);
         let size = Rect {
-            x: region.x + (region.width - image.width) / 2,
-            y: region.y + (region.height - image.height) / 2,
+            x: (region.x + (region.width - image.width) / 2).clamp(bounds.x, max_x),
+            y: (region.y + (region.height - image.height) / 2).clamp(bounds.y, max_y),
             width: image.width,
             height: image.height,
         };
@@ -949,7 +981,13 @@ impl Label {
                 ULW_ALPHA,
             ))?;
         }
-        self.panel.show(size);
+        // UpdateLayeredWindow already updated position and size. Call SetWindowPos only
+        // when transitioning from hidden to visible.
+        if self.panel.1.get().is_none() {
+            self.panel.show(size);
+        } else {
+            self.panel.1.set(Some(size));
+        }
         Ok(())
     }
 }
@@ -1164,13 +1202,14 @@ mod tests {
             assert_eq!(offset(overlay.tip.0), info.nPage as i32);
             overlay.scroll_tip(-400);
             assert_eq!(offset(overlay.tip.0), 0);
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(overlay.tip.0).max(96) as i32;
             SendMessageW(
                 overlay.tip.0,
                 WM_MOUSEWHEEL,
                 (u32::from((-120i16) as u16) << 16) as usize,
                 0,
             );
-            assert_eq!(offset(overlay.tip.0), 120);
+            assert_eq!(offset(overlay.tip.0), scale(120, dpi));
             assert_eq!(overlay.tip_content().buffer.dc, buffer);
             overlay.tip("Short tip", &cfg).unwrap();
             assert!(!overlay.tip_scrollable());

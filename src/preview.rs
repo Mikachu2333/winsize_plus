@@ -19,12 +19,23 @@ fn strokes(rect: Rect, area: Rect, width: i32) -> [Rect; 4] {
         .y
         .saturating_add(rect.height)
         .min(area.y.saturating_add(area.height));
+    if left >= right || top >= bottom {
+        return [Rect::default(); 4];
+    }
     // Interior edges share one centered stroke, instead of two inward strokes joined
     // across adjacent rectangles. Outer screen edges remain clipped inside the screen.
-    let vx =
-        |edge: i32| (edge - width / 2).clamp(area.x, (area.x + area.width - width).max(area.x));
-    let hy =
-        |edge: i32| (edge - width / 2).clamp(area.y, (area.y + area.height - width).max(area.y));
+    let max_x = area
+        .x
+        .saturating_add(area.width)
+        .saturating_sub(width)
+        .max(area.x);
+    let max_y = area
+        .y
+        .saturating_add(area.height)
+        .saturating_sub(width)
+        .max(area.y);
+    let vx = |edge: i32| edge.saturating_sub(width / 2).clamp(area.x, max_x);
+    let hy = |edge: i32| edge.saturating_sub(width / 2).clamp(area.y, max_y);
     [
         Rect {
             x: vx(left),
@@ -352,9 +363,22 @@ impl Preview {
             .and_then(|i| self.regions.get(i))
             .map(|r| r.name.clone());
         let chosen = std::mem::take(&mut self.chosen);
+        if self.interactive {
+            self.painting =
+                cfg.preview_mode == "always" || (cfg.preview_mode == "selected" && !chosen.is_empty());
+        }
         self.rebuild(monitor, cfg)?;
         for region in chosen {
-            self.toggle(region.name, region.rect, cfg)?;
+            let rect = self
+                .regions
+                .iter()
+                .find(|r| r.name == region.name)
+                .map_or(region.rect, |r| r.rect);
+            self.toggle(region.name, rect, cfg)?;
+        }
+        if !self.painting {
+            self.hide_layers();
+            return Ok(());
         }
         let index = selected.and_then(|name| self.regions.iter().position(|r| r.name == name));
         if let Some((x, y)) = self.pointer {
@@ -395,11 +419,9 @@ impl Preview {
         self.envelope.hide();
         if let Some(rect) = self.selection_rect() {
             let area = desktop::desktop();
-            outline(
-                &self.envelope,
-                &[(rect, area, area, cfg.outline.width.max(2))],
-                area,
-            )?;
+            let dpi = self.display.as_ref().map_or(96, |(_, d)| d.dpi);
+            let width = ((cfg.outline.width * dpi + 48) / 96).max(2);
+            outline(&self.envelope, &[(rect, area, area, width)], area)?;
             self.envelope
                 .style(unsafe { GetSysColor(COLOR_HIGHLIGHT) }, 255);
             self.envelope.show(area);
@@ -541,10 +563,10 @@ impl Preview {
         );
         self.display = Some((monitor, display));
         self.display_epoch = desktop::display_epoch();
-        self.show_base(cfg)?;
+        self.show_base();
         Ok(())
     }
-    fn show_base(&mut self, _cfg: &Config) -> Result<(), String> {
+    fn show_base(&mut self) {
         self.highlight.hide();
         self.candidate_outline.hide();
         for panel in &self.overlaps {
@@ -555,7 +577,6 @@ impl Preview {
         if self.painting {
             self.base.show(desktop::desktop());
         }
-        Ok(())
     }
     fn highlight(&mut self, selected: Option<usize>, cfg: &Config) -> Result<(), String> {
         if self.selected == selected {
@@ -611,12 +632,25 @@ impl Preview {
             self.highlight.show(region.rect);
             if self.interactive {
                 let desktop = desktop::desktop();
-                let width = ((cfg.outline.width + 2) * dpi / 96).max(3);
-                outline(
-                    &self.candidate_outline,
-                    &[(region.rect, region.area, region.area, width)],
-                    desktop,
-                )?;
+                let stroke = |d: i32| ((cfg.outline.width + 2) * d / 96).max(3);
+                let segments: Vec<_> = if region.virtual_area {
+                    desktop::displays()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| (region.rect, region.area, d.full, stroke(d.dpi)))
+                        .collect()
+                } else {
+                    vec![(region.rect, region.area, region.area, stroke(dpi))]
+                };
+                if segments.is_empty() {
+                    outline(
+                        &self.candidate_outline,
+                        &[(region.rect, region.area, region.area, stroke(dpi))],
+                        desktop,
+                    )?;
+                } else {
+                    outline(&self.candidate_outline, &segments, desktop)?;
+                }
                 self.candidate_outline
                     .style(unsafe { GetSysColor(COLOR_HIGHLIGHT) }, 255);
                 self.candidate_outline.show(desktop);
@@ -638,8 +672,8 @@ impl Preview {
     pub fn tick(&mut self, cfg: &Config) -> Result<(), String> {
         if self.active() {
             let point = desktop::cursor()?;
-            // Mouse hooks can miss moves while a native UI operation is running. Polling
-            // only changed coordinates avoids starting a fresh dwell at the old deadline.
+            // Mouse hooks can miss moves while a native UI operation is running. Poll only
+            // when pointer coordinates or display topology changed to avoid redundant redraws.
             if self.pointer != Some((point.x, point.y))
                 || self.display_epoch != desktop::display_epoch()
             {

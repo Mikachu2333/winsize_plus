@@ -1,14 +1,18 @@
 //! Four narrow layered strips mark the captured target without a full-window bitmap.
 use crate::{
-    desktop::{self, err},
+    desktop,
     layout::Rect,
     overlay::Panel,
 };
-use std::ptr::null_mut;
-use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+use std::ptr::{from_mut, null_mut};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Dwm::*,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+};
 
-fn edges(rect: Rect) -> [Rect; 4] {
-    let width = 4.min(rect.width.max(0)).min(rect.height.max(0));
+fn edges(rect: Rect, border: i32) -> [Rect; 4] {
+    let width = border.max(1).min(rect.width.max(0)).min(rect.height.max(0));
     let middle = (rect.height - width * 2).max(0);
     let bottom = width.min(rect.height - width);
     let right = width.min(rect.width - width);
@@ -57,8 +61,25 @@ impl TargetMarker {
         self.target = null_mut();
     }
     pub fn show(&mut self, target: HWND) -> Result<(), String> {
+        let result = self.show_inner(target);
+        if result.is_err() {
+            self.hide();
+        }
+        result
+    }
+    fn show_inner(&mut self, target: HWND) -> Result<(), String> {
         // SAFETY: window-manager queries validate external HWNDs; no foreign memory is read.
-        if unsafe { IsWindowVisible(target) == 0 || IsIconic(target) != 0 } {
+        let mut cloaked = 0u32;
+        let visible = unsafe {
+            DwmGetWindowAttribute(
+                target,
+                DWMWA_CLOAKED as u32,
+                from_mut(&mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            IsWindowVisible(target) != 0 && IsIconic(target) == 0 && cloaked == 0
+        };
+        if !visible {
             self.hide();
             return Ok(());
         }
@@ -84,6 +105,9 @@ impl TargetMarker {
         {
             return Ok(());
         }
+        let dpi = unsafe { GetDpiForWindow(target) }.max(96) as i32;
+        let border = ((4 * dpi + 48) / 96).max(2);
+        let strip_rects = edges(rect, border);
         // Match the target's normal/topmost group before showing, then insert the
         // strips immediately above it. Existing preview windows retain their order.
         unsafe {
@@ -108,33 +132,53 @@ impl TargetMarker {
             while panels.iter().any(|p| p.0 == anchor) {
                 anchor = GetWindow(anchor, GW_HWNDPREV);
             }
-            let mut batch = BeginDeferWindowPos(4);
-            if batch.is_null() {
-                return Err(err());
-            }
-            for (panel, edge) in panels.iter().zip(edges(rect)) {
-                batch = DeferWindowPos(
-                    batch,
-                    panel.0,
-                    anchor,
-                    edge.x,
-                    edge.y,
-                    edge.width.max(1),
-                    edge.height.max(1),
-                    SWP_NOACTIVATE
-                        | SWP_NOOWNERZORDER
-                        | if edge.width > 0 && edge.height > 0 {
-                            SWP_SHOWWINDOW
-                        } else {
-                            SWP_HIDEWINDOW
-                        },
-                );
+            let place = |mut after: HWND, no_zorder: bool| -> Result<(), u32> {
+                let mut batch = BeginDeferWindowPos(4);
                 if batch.is_null() {
-                    return Err(err());
+                    return Err(GetLastError());
                 }
-                anchor = panel.0;
+                for (panel, edge) in panels.iter().zip(strip_rects) {
+                    batch = DeferWindowPos(
+                        batch,
+                        panel.0,
+                        if no_zorder { null_mut() } else { after },
+                        edge.x,
+                        edge.y,
+                        edge.width.max(1),
+                        edge.height.max(1),
+                        SWP_NOACTIVATE
+                            | SWP_NOOWNERZORDER
+                            | if no_zorder { SWP_NOZORDER } else { 0 }
+                            | if edge.width > 0 && edge.height > 0 {
+                                SWP_SHOWWINDOW
+                            } else {
+                                SWP_HIDEWINDOW
+                            },
+                    );
+                    if batch.is_null() {
+                        return Err(GetLastError());
+                    }
+                    after = panel.0;
+                }
+                if EndDeferWindowPos(batch) == 0 {
+                    return Err(GetLastError());
+                }
+                Ok(())
+            };
+            match place(anchor, false) {
+                Ok(()) => {}
+                Err(ERROR_ACCESS_DENIED) => {
+                    // UIPI rejects hWndInsertAfter when an elevated/UIAccess window sits
+                    // directly above target. Fall back to the top of our own Z-order band.
+                    let fallback = if topmost { HWND_TOPMOST } else { HWND_TOP };
+                    place(fallback, false)
+                        .or_else(|_| place(null_mut(), true))
+                        .map_err(|code| std::io::Error::from_raw_os_error(code as i32).to_string())?;
+                }
+                Err(code) => {
+                    return Err(std::io::Error::from_raw_os_error(code as i32).to_string());
+                }
             }
-            desktop::check(EndDeferWindowPos(batch))?;
         }
         self.target = target;
         self.rect = Some(rect);
@@ -305,7 +349,7 @@ mod tests {
                 width,
                 height,
             };
-            let edges = edges(rect);
+            let edges = edges(rect, 4);
             for y in rect.y..rect.y + height {
                 for x in rect.x..rect.x + width {
                     let count = edges

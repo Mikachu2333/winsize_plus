@@ -12,15 +12,30 @@ pub const SHADOW_LIGHT_ALPHA: u8 = 36; // Fluent colorNeutralShadowKey: 14%.
 pub const SHADOW_DARK_ALPHA: u8 = 71; // Fluent colorNeutralShadowKey: 28%.
 
 pub fn accent() -> u32 {
-    let mut argb = 0;
-    let mut opaque = 0;
-    // SAFETY: DWM only writes two stack-owned scalar values.
-    if unsafe { windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut argb, &mut opaque) }
-        >= 0
-    {
-        colorref(argb & 0x00ff_ffff)
-    } else {
-        unsafe { GetSysColor(windows_sys::Win32::Graphics::Gdi::COLOR_HIGHLIGHT) }
+    unsafe {
+        use windows_sys::{Win32::System::Registry::*, core::w};
+        let mut abgr = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut abgr as *mut u32).cast(),
+            &mut len,
+        ) == 0
+        {
+            return abgr & 0x00ff_ffff;
+        }
+        let mut argb = 0;
+        let mut opaque = 0;
+        // SAFETY: DWM only writes two stack-owned scalar values.
+        if windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
+            colorref(argb & 0x00ff_ffff)
+        } else {
+            GetSysColor(windows_sys::Win32::Graphics::Gdi::COLOR_HIGHLIGHT)
+        }
     }
 }
 

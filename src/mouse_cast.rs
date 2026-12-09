@@ -393,7 +393,12 @@ impl MouseVisuals {
         let slot = &mut self.slots[index];
         if flags & RELEASE != 0 {
             if let Some(envelope) = &mut slot.envelope {
-                envelope.release_at = Some(now.max(envelope.since + CLICK_HOLD));
+                // Ignore duplicate releases when the envelope is already fading out.
+                if envelope.to > 0.0 && envelope.release_at.is_none() {
+                    envelope.release_at = Some(now.max(envelope.since + CLICK_HOLD));
+                } else {
+                    return Ok(());
+                }
             } else {
                 return Ok(());
             }
