@@ -414,11 +414,13 @@ fn execute(args: &[String]) -> Result<(), String> {
                 eprintln!("{error}");
                 // Private helper protocol: the parent may request consent only for
                 // access denial, not for malformed XML or an unavailable service.
-                std::process::exit(if error.code() == windows::core::HRESULT::from_win32(5) {
-                    5
-                } else {
-                    1
-                });
+                std::process::exit(
+                    if error.code() == windows::core::WIN32_ERROR(5).to_hresult() {
+                        5
+                    } else {
+                        1
+                    },
+                );
             }
             return Ok(());
         }

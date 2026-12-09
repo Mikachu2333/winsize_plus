@@ -14,7 +14,7 @@ fn xml(text: &str) -> String {
 fn account() -> Result<String, String> {
     let mut account = [0u16; 512];
     let mut size = account.len() as u32;
-    if !unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut size) } {
+    if unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut size) } == 0 {
         return Err(err());
     }
     Ok(String::from_utf16_lossy(&account[..size as usize]))
@@ -154,7 +154,7 @@ fn sync_task(name: BSTR, task: Option<String>) -> windows::core::Result<()> {
                     ));
                 }
             } else if let Err(error) = folder.DeleteTask(&name, 0)
-                && error.code() != windows::core::HRESULT::from_win32(2)
+                && error.code() != windows::core::WIN32_ERROR(2).to_hresult()
             {
                 return Err(error);
             }
@@ -174,7 +174,7 @@ fn task_matches(
         let mut user = BSTR::new();
         principal.UserId(&mut user)?;
         let normalize = |user: &BSTR| -> windows::core::Result<BSTR> {
-            let text = user.to_string();
+            let text = user.display().to_string();
             if text.is_empty() || text.starts_with("S-1-") {
                 return Ok(user.clone());
             }
@@ -354,7 +354,12 @@ mod tests {
             let mut expected_xml = BSTR::new();
             actual.XmlText(&mut actual_xml).unwrap();
             expected.XmlText(&mut expected_xml).unwrap();
-            assert!(matches, "actual: {actual_xml}\nexpected: {expected_xml}");
+            assert!(
+                matches,
+                "actual: {}\nexpected: {}",
+                actual_xml.display(),
+                expected_xml.display()
+            );
             sync_task(name.clone(), Some(xml.replace("--resident", "--settings"))).unwrap();
             assert!(
                 !task_matches(
@@ -387,7 +392,7 @@ mod tests {
             sync_task(name.clone(), Some(legacy)).unwrap();
             let mut desired = BSTR::new();
             expected.XmlText(&mut desired).unwrap();
-            sync_task(name.clone(), Some(desired.to_string())).unwrap();
+            sync_task(name.clone(), Some(desired.display().to_string())).unwrap();
             assert!(
                 task_matches(
                     &folder.GetTask(&name).unwrap().Definition().unwrap(),

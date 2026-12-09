@@ -1764,7 +1764,7 @@ fn preserve_concurrent_edit(backup: &Path, expected: &[u8]) -> io::Result<()> {
     if bytes != expected {
         return Err(conflict());
     }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: delete the compared file by its live handle while writes and renames
     // remain denied; no path lookup can switch which version is being removed.
     if unsafe {
