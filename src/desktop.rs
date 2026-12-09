@@ -104,9 +104,9 @@ fn query_display(monitor: HMONITOR) -> Result<Display, String> {
                 .unwrap_or(info.szDevice.len())],
         );
         let number = device
-            .trim_start_matches(r"\\.\DISPLAY")
-            .parse()
-            .map_err(|_| format!("Unknown display device / 未知屏幕设备: {device}"))?;
+            .strip_prefix(r"\\.\DISPLAY")
+            .and_then(|rest| rest.parse::<u32>().ok())
+            .unwrap_or(0);
         let mut dpi_x = 0u32;
         let mut dpi_y = 0u32;
         let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
@@ -145,7 +145,20 @@ pub fn displays() -> Result<Vec<Display>, String> {
             from_mut(&mut monitors) as isize,
         ))?;
     }
-    monitors.into_iter().map(display).collect()
+    let mut result = Vec::with_capacity(monitors.len());
+    let mut last_error = None;
+    for monitor in monitors {
+        match display(monitor) {
+            Ok(screen) => result.push(screen),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if result.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(result)
 }
 pub fn screen(point: POINT, wanted: u32) -> Result<Display, String> {
     if wanted == 0 {
@@ -173,6 +186,37 @@ fn pid(hwnd: HWND) -> u32 {
     unsafe { GetWindowThreadProcessId(hwnd, &mut id) };
     id
 }
+/// For UWP ApplicationFrameWindow hosts, resolve the child CoreWindow's process ID so
+/// selectors, display names, and exclusions identify the actual app instead of ApplicationFrameHost.
+fn effective_pid(hwnd: HWND) -> u32 {
+    let host = pid(hwnd);
+    if host == 0 || class(hwnd) != "ApplicationFrameWindow" {
+        return host;
+    }
+    struct ChildSearch {
+        host: u32,
+        found: u32,
+    }
+    unsafe extern "system" fn find_uwp(child: HWND, data: LPARAM) -> i32 {
+        let search = unsafe { &mut *(data as *mut ChildSearch) };
+        let child_pid = pid(child);
+        if child_pid != 0 && child_pid != search.host {
+            search.found = child_pid;
+            0
+        } else {
+            1
+        }
+    }
+    let mut search = ChildSearch { host, found: 0 };
+    unsafe {
+        EnumChildWindows(hwnd, Some(find_uwp), from_mut(&mut search) as isize);
+    }
+    if search.found != 0 {
+        search.found
+    } else {
+        host
+    }
+}
 fn class(hwnd: HWND) -> String {
     let mut buf = [0; 257];
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
@@ -194,7 +238,7 @@ fn name(hwnd: HWND) -> String {
 }
 fn process_path(hwnd: HWND) -> String {
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid(hwnd));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, effective_pid(hwnd));
         if process.is_null() {
             return String::new();
         }
@@ -224,7 +268,7 @@ pub fn window_text(hwnd: HWND, format: &str) -> String {
     let values = [
         ("hwnd", format!("0x{:X}", hwnd as usize)),
         ("title", id.title),
-        ("pid", pid(hwnd).to_string()),
+        ("pid", effective_pid(hwnd).to_string()),
         ("process", id.name),
         ("display_name", display_name),
         ("class", id.class),
@@ -253,13 +297,14 @@ fn process_description(hwnd: HWND) -> Option<String> {
     let path = wide(process_path(hwnd));
     unsafe {
         let mut ignored = 0;
-        let size = GetFileVersionInfoSizeW(path.as_ptr(), &mut ignored);
+        let flags = FILE_VER_GET_LOCALISED | FILE_VER_GET_NEUTRAL;
+        let size = GetFileVersionInfoSizeExW(flags, path.as_ptr(), &mut ignored);
         if size == 0 || size > 16 * 1024 * 1024 {
             return None;
         }
         // Typed storage guarantees UTF-16 alignment independently of the allocator.
         let mut data = vec![0u16; (size as usize).div_ceil(2)];
-        if GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+        if GetFileVersionInfoExW(flags, path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
             return None;
         }
         let mut pointer = null_mut();
@@ -290,16 +335,16 @@ fn process_description(hwnd: HWND) -> Option<String> {
         {
             return None;
         }
-        Some(
-            String::from_utf16_lossy(version_units(
-                &data,
-                size as usize,
-                pointer.cast(),
-                length as usize,
-            )?)
-            .trim_end_matches('\0')
-            .to_owned(),
-        )
+        let description = String::from_utf16_lossy(version_units(
+            &data,
+            size as usize,
+            pointer.cast(),
+            length as usize,
+        )?)
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+        (!description.is_empty()).then_some(description)
     }
 }
 fn version_units(
@@ -337,7 +382,7 @@ pub fn identity(hwnd: HWND) -> Identity {
         title: title(hwnd),
     }
 }
-fn eligible(hwnd: HWND) -> bool {
+fn eligible_class(hwnd: HWND) -> Option<String> {
     unsafe {
         if hwnd.is_null()
             || IsWindowVisible(hwnd) == 0
@@ -348,10 +393,22 @@ fn eligible(hwnd: HWND) -> bool {
             // Settings run in a separate process; owned native dialogs share its root owner.
             || crate::identity::settings_class(&class(GetAncestor(hwnd, GA_ROOTOWNER)))
         {
-            return false;
+            return None;
         }
-        !matches!(
-            class(hwnd).as_str(),
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            from_mut(&mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        ) >= 0
+            && cloaked != 0
+        {
+            return None;
+        }
+        let window_class = class(hwnd);
+        if matches!(
+            window_class.as_str(),
             "Progman"
                 | "WorkerW"
                 | "Shell_TrayWnd"
@@ -359,8 +416,14 @@ fn eligible(hwnd: HWND) -> bool {
                 | "NotifyIconOverflowWindow"
                 | "WinSizeP.Overlay"
                 | "WinSizeP.TopmostMarker"
-        )
+        ) {
+            return None;
+        }
+        Some(window_class)
     }
+}
+fn eligible(hwnd: HWND) -> bool {
+    eligible_class(hwnd).is_some()
 }
 pub fn allowed(hwnd: HWND, exclusions: &[Identity]) -> bool {
     eligible(hwnd)
@@ -373,12 +436,16 @@ fn excluded_or_unknown(id: &Identity, exclusions: &[Identity]) -> bool {
         .any(|rule| rule.matches(id) || (!rule.name.is_empty() && id.name.is_empty()))
 }
 fn matches(hwnd: HWND, selector: &Selector) -> bool {
-    eligible(hwnd)
-        && selector.pid.is_none_or(|id| id == pid(hwnd))
+    let Some(window_class) = eligible_class(hwnd) else {
+        return false;
+    };
+    selector
+        .class
+        .as_ref()
+        .is_none_or(|text| *text == window_class)
         && selector
-            .class
-            .as_ref()
-            .is_none_or(|text| *text == class(hwnd))
+            .pid
+            .is_none_or(|id| id == pid(hwnd) || id == effective_pid(hwnd))
         && selector
             .title
             .as_ref()
@@ -459,6 +526,7 @@ pub fn bounds(hwnd: HWND) -> Result<(Rect, Rect), String> {
 
 pub struct Drag {
     original: Option<WINDOWPLACEMENT>,
+    original_outer: Option<Rect>,
     linked: Option<crate::neighbors::Drag>,
     hwnd: HWND,
     origin: POINT,
@@ -466,13 +534,47 @@ pub struct Drag {
     resize: bool,
     minimum: (i32, i32),
 }
-fn restore(hwnd: HWND) -> Result<(), String> {
+/// Pre-populate MINMAXINFO with Win32's default DPI-scaled track limits before sending
+/// WM_GETMINMAXINFO, matching DefWindowProcW behavior so standard windows report true minimums.
+pub(crate) fn default_minmax_info(hwnd: HWND) -> MINMAXINFO {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut info = MINMAXINFO::default();
+        info.ptMinTrackSize = POINT {
+            x: GetSystemMetricsForDpi(SM_CXMINTRACK, dpi).max(1),
+            y: GetSystemMetricsForDpi(SM_CYMINTRACK, dpi).max(1),
+        };
+        info.ptMaxTrackSize = POINT {
+            x: GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi).max(info.ptMinTrackSize.x),
+            y: GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi).max(info.ptMinTrackSize.y),
+        };
+        info
+    }
+}
+fn settle_bounds(hwnd: HWND) -> Result<(Rect, Rect), String> {
+    let mut observed = bounds(hwnd)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let mut stable = std::time::Instant::now();
+    while std::time::Instant::now() < deadline {
+        operations::check_cancelled()?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let current = bounds(hwnd)?;
+        if current != observed {
+            observed = current;
+            stable = std::time::Instant::now();
+        } else if stable.elapsed() >= std::time::Duration::from_millis(25) {
+            break;
+        }
+    }
+    Ok(observed)
+}
+fn restore(hwnd: HWND) -> Result<bool, String> {
     operations::check_cancelled()?;
     // SAFETY: HWND is validated by the caller. Posting a restore never waits for
     // the target's window procedure; polling only queries window-manager state.
     unsafe {
         if IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut minimized = IsIconic(hwnd) != 0;
         check(ShowWindowAsync(hwnd, SW_RESTORE))?;
@@ -491,7 +593,7 @@ fn restore(hwnd: HWND) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    Ok(())
+    Ok(true)
 }
 impl Drag {
     pub fn start(hwnd: HWND, origin: POINT, resize: bool, cfg: &Config) -> Result<Self, String> {
@@ -501,6 +603,7 @@ impl Drag {
         {
             return Ok(Self {
                 original: None,
+                original_outer: None,
                 linked: Some(linked),
                 hwnd,
                 origin,
@@ -516,20 +619,29 @@ impl Drag {
             if IsHungAppWindow(hwnd) != 0 {
                 return Err(cfg.tr("Window unresponsive", "窗口无响应").into());
             }
+            let was_normal = IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0;
+            let original_outer = was_normal.then(|| bounds(hwnd).map(|(outer, _)| outer)).transpose()?;
             let mut original = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
             check(GetWindowPlacement(hwnd, &mut original))?;
-            if let Err(error) = restore(hwnd) {
-                original.flags |= WPF_ASYNCWINDOWPLACEMENT;
-                SetWindowPlacement(hwnd, &original);
-                return Err(error);
-            }
-            let (outer, frame) = bounds(hwnd)?;
-            let mut limits = MINMAXINFO::default();
+            let restored = match restore(hwnd) {
+                Ok(restored) => restored,
+                Err(error) => {
+                    original.flags |= WPF_ASYNCWINDOWPLACEMENT;
+                    SetWindowPlacement(hwnd, &original);
+                    return Err(error);
+                }
+            };
+            let (outer, frame) = if restored {
+                settle_bounds(hwnd)?
+            } else {
+                bounds(hwnd)?
+            };
+            let mut limits = default_minmax_info(hwnd);
             let mut result = 0;
-            SendMessageTimeoutW(
+            let _ = SendMessageTimeoutW(
                 hwnd,
                 WM_GETMINMAXINFO,
                 0,
@@ -538,12 +650,15 @@ impl Drag {
                 100,
                 &mut result,
             );
+            let border_x = outer.width.saturating_sub(frame.width);
+            let border_y = outer.height.saturating_sub(frame.height);
             let minimum = (
-                (limits.ptMinTrackSize.x - (outer.width - frame.width)).max(1),
-                (limits.ptMinTrackSize.y - (outer.height - frame.height)).max(1),
+                limits.ptMinTrackSize.x.saturating_sub(border_x).max(1),
+                limits.ptMinTrackSize.y.saturating_sub(border_y).max(1),
             );
             Ok(Self {
                 original: Some(original),
+                original_outer,
                 linked: None,
                 hwnd,
                 origin,
@@ -559,14 +674,59 @@ impl Drag {
         }
         let wanted = drag_rect(self.frame, self.origin, point, self.resize, self.minimum);
         let (outer, frame) = bounds(self.hwnd)?;
-        if wanted != frame {
-            set_frame(self.hwnd, wanted, outer, frame)?;
+        if self.resize {
+            if wanted != frame {
+                set_frame(self.hwnd, wanted, outer, frame)?;
+            }
+        } else if (wanted.x, wanted.y) != (frame.x, frame.y) {
+            // Preserve SWP_NOSIZE on move-only drags so moving across mixed-DPI
+            // monitors does not fight the target's WM_DPICHANGED scaling.
+            let target = frame_position(
+                Rect {
+                    x: wanted.x,
+                    y: wanted.y,
+                    width: frame.width,
+                    height: frame.height,
+                },
+                outer,
+                frame,
+            )?;
+            operations::check_cancelled()?;
+            unsafe {
+                check(SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    target.x,
+                    target.y,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER,
+                ))?;
+            }
         }
         Ok(())
     }
     pub fn cancel(&self) -> Result<(), String> {
         if let Some(linked) = &self.linked {
             linked.cancel()
+        } else if let Some(outer) = self.original_outer {
+            // Normal windows (including Aero-Snapped windows) restore their exact
+            // starting bounds instead of reverting to pre-snap rcNormalPosition.
+            unsafe {
+                check(SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    outer.x,
+                    outer.y,
+                    outer.width,
+                    outer.height,
+                    SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                ))
+            }
         } else if let Some(original) = &self.original {
             let mut placement = *original;
             placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
@@ -663,8 +823,14 @@ fn position(hwnd: HWND, req: &Request, cfg: &Config, point: POINT) -> Result<(),
             })
         };
         // Reject missing monitors and invalid rectangles before restoring a maximized target.
+        // Skip iconic outer-vs-frame margin subtraction because GetWindowRect is (-32000,-32000,160,28)
+        // while DWM may still report the pre-minimized frame.
         let (outer, frame) = bounds(hwnd)?;
-        frame_position(resolve(frame)?, outer, frame)?;
+        if IsIconic(hwnd) == 0 {
+            frame_position(resolve(frame)?, outer, frame)?;
+        } else {
+            resolve(frame)?;
+        }
         restore(hwnd)?;
         let (outer, frame) = bounds(hwnd)?;
         let wanted = resolve(frame)?;
@@ -763,10 +929,18 @@ fn centered_rect(frame: Rect, source_dpi: i32, destination: &Display) -> Rect {
     }
 }
 fn center_window(hwnd: HWND, cfg: &Config, point: POINT) -> Result<(), String> {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Err("Window unresponsive / 窗口无响应".into());
+    }
     let destination = screen(point, 0)?;
+    let restored = restore(hwnd)?;
     let source = display(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
-    restore(hwnd)?;
-    let wanted = centered_rect(bounds(hwnd)?.1, source.dpi, &destination);
+    let (_, frame) = if restored {
+        settle_bounds(hwnd)?
+    } else {
+        bounds(hwnd)?
+    };
+    let wanted = centered_rect(frame, source.dpi, &destination);
     position(
         hwnd,
         &Request {
@@ -781,11 +955,28 @@ fn center_window(hwnd: HWND, cfg: &Config, point: POINT) -> Result<(), String> {
 }
 fn fullscreen_window(hwnd: HWND, cfg: &Config, point: POINT) -> Result<(), String> {
     use std::time::{Duration, Instant};
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Err("Window unresponsive / 窗口无响应".into());
+    }
+    let target_screen = screen(point, 0)?;
     // SAFETY: only a payload-free system command is sent to the validated target.
     unsafe {
         if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0 {
-            if IsZoomed(hwnd) != 0 {
+            let current_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let target_monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let same_monitor = current_monitor == target_monitor;
+            if IsZoomed(hwnd) != 0 && same_monitor {
                 return Ok(());
+            }
+            if !same_monitor {
+                restore(hwnd)?;
+                let (outer, frame) = bounds(hwnd)?;
+                let wanted = centered_rect(
+                    frame,
+                    display(current_monitor).map_or(target_screen.dpi, |d| d.dpi),
+                    &target_screen,
+                );
+                set_frame(hwnd, wanted, outer, frame)?;
             }
             let mut result = 0;
             if SendMessageTimeoutW(
@@ -804,12 +995,18 @@ fn fullscreen_window(hwnd: HWND, cfg: &Config, point: POINT) -> Result<(), Strin
                     if IsZoomed(hwnd) != 0 {
                         return Ok(());
                     }
+                    if let Ok((_, frame)) = bounds(hwnd)
+                        && frame == target_screen.full
+                    {
+                        // Respect custom borderless fullscreen without shrinking to work area.
+                        return Ok(());
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
         }
     }
-    let work = screen(point, 0)?.work;
+    let work = target_screen.work;
     position(
         hwnd,
         &Request {
@@ -854,11 +1051,14 @@ pub fn topmost(hwnd: HWND) -> Result<bool, String> {
         Ok(style as u32 & WS_EX_TOPMOST != 0)
     }
 }
-fn set_topmost(hwnd: HWND, mode: Switch) -> Result<(), String> {
+fn set_topmost(hwnd: HWND, mode: Switch) -> Result<bool, String> {
     let current = topmost(hwnd)?;
     let wanted = mode.value(current);
     if wanted == current {
-        return Ok(());
+        return Ok(current);
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Err("Window unresponsive / 窗口无响应".into());
     }
     // SAFETY: SetWindowPos validates the handle. Keep the request asynchronous
     // so an unresponsive window procedure cannot block this thread indefinitely.
@@ -876,9 +1076,28 @@ fn set_topmost(hwnd: HWND, mode: Switch) -> Result<(), String> {
     // Posting the request only confirms it was queued. Wait for the actual
     // style before a caller reports success or decides the next toggle.
     let until = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let mut answered: Option<std::time::Instant> = None;
     loop {
+        operations::check_cancelled()?;
         if topmost(hwnd)? == wanted {
-            return Ok(());
+            return Ok(wanted);
+        }
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return Err("Window unresponsive / 窗口无响应".into());
+        }
+        // If the target thread already processed messages and kept ignoring the
+        // change, fail promptly instead of blocking for the full 1.2s timeout.
+        let mut reply = 0;
+        if unsafe { SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 50, &mut reply) }
+            != 0
+        {
+            match answered {
+                Some(first) if first.elapsed() >= std::time::Duration::from_millis(200) => {
+                    return Err("Always-on-top change was refused / 目标窗口拒绝更改置顶状态".into());
+                }
+                Some(_) => {}
+                None => answered = Some(std::time::Instant::now()),
+            }
         }
         if std::time::Instant::now() >= until {
             return Err("Always-on-top change timed out / 置顶状态切换超时".into());
@@ -922,8 +1141,8 @@ pub fn apply(
         position(hwnd, req, cfg, point)?
     }
     if let Some(mode) = req.top {
-        set_topmost(hwnd, mode)?;
-        crate::topmost_marker::record(hwnd, topmost(hwnd)?)?;
+        let state = set_topmost(hwnd, mode)?;
+        crate::topmost_marker::record(hwnd, state)?;
     }
     if let (Some(mode), Some(id)) = (req.ignore, id) {
         if id.name.is_empty() {

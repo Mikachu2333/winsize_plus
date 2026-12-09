@@ -48,6 +48,7 @@ struct State {
     job: Option<(u64, Work)>,
     motion: Option<Motion>,
     busy: bool,
+    running: bool,
     error: Option<String>,
 }
 struct Shared {
@@ -56,8 +57,12 @@ struct Shared {
     generation: AtomicU64,
     stopped: AtomicBool,
 }
+fn lock(mutex: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 pub(crate) struct Operations {
     shared: Arc<Shared>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 pub(crate) struct Drag {
     shared: Arc<Shared>,
@@ -72,15 +77,18 @@ impl Operations {
             generation: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         });
-        let worker = shared.clone();
-        std::thread::Builder::new()
+        let worker_shared = shared.clone();
+        let worker = std::thread::Builder::new()
             .name("winsizep-geometry".into())
-            .spawn(move || run(worker))
+            .spawn(move || run(worker_shared))
             .map_err(|e| e.to_string())?;
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
     }
     fn submit(&self, work: Work, motion: Option<((i32, i32), bool)>) -> u64 {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = lock(&self.shared.state);
         let id = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         state.job = Some((id, work));
         state.motion = motion.map(|(point, finished)| Motion {
@@ -125,38 +133,37 @@ impl Operations {
         cancel(&self.shared, None);
     }
     pub fn pending(&self) -> bool {
-        self.shared.state.lock().unwrap().busy
+        lock(&self.shared.state).busy
     }
     pub fn poll(&self) -> Result<(), String> {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .error
-            .take()
-            .map_or(Ok(()), Err)
+        lock(&self.shared.state).error.take().map_or(Ok(()), Err)
     }
 }
 impl Drop for Operations {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
         self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 fn cancel(shared: &Shared, id: Option<u64>) {
-    let mut state = shared.state.lock().unwrap();
+    let mut state = lock(&shared.state);
     if id.is_none_or(|id| shared.generation.load(Ordering::Acquire) == id) {
         shared.generation.fetch_add(1, Ordering::AcqRel);
         state.job = None;
         state.motion = None;
-        state.busy = false;
+        if !state.running {
+            state.busy = false;
+        }
     }
     shared.wake.notify_one();
 }
 impl Drag {
     pub fn follow(&self, point: POINT) -> Result<(), String> {
         self.last.set((point.x, point.y));
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = lock(&self.shared.state);
         if let Some(error) = state.error.take() {
             return Err(error);
         }
@@ -177,7 +184,7 @@ impl Drag {
 }
 impl Drop for Drag {
     fn drop(&mut self) {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = lock(&self.shared.state);
         if self.shared.generation.load(Ordering::Acquire) == self.id {
             state.motion = Some(Motion {
                 id: self.id,
@@ -197,7 +204,9 @@ fn run(shared: Arc<Shared>) {
     let mut drag: Option<(u64, desktop::Drag)> = None;
     loop {
         let (job, motion) = {
-            let mut state = shared.state.lock().unwrap();
+            let mut state = lock(&shared.state);
+            state.running = false;
+            state.busy = drag.is_some() || state.job.is_some() || state.motion.is_some();
             while state.job.is_none()
                 && state.motion.is_none()
                 && !shared.stopped.load(Ordering::Acquire)
@@ -205,8 +214,9 @@ fn run(shared: Arc<Shared>) {
                     .as_ref()
                     .is_none_or(|(id, _)| *id == shared.generation.load(Ordering::Acquire))
             {
-                state = shared.wake.wait(state).unwrap();
+                state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
+            state.running = true;
             (state.job.take(), state.motion.take())
         };
         if drag.as_ref().is_some_and(|(id, _)| {
@@ -217,6 +227,9 @@ fn run(shared: Arc<Shared>) {
             let _ = old.cancel();
         }
         if shared.stopped.load(Ordering::Acquire) {
+            let mut state = lock(&shared.state);
+            state.running = false;
+            state.busy = false;
             return;
         }
         if let Some((id, job)) = job {
@@ -258,55 +271,50 @@ fn run(shared: Arc<Shared>) {
                 .map(|d| drag = Some((id, d))),
             };
             CANCELLATION.with_borrow_mut(|c| *c = None);
-            let mut state = shared.state.lock().unwrap();
+            let mut state = lock(&shared.state);
             if shared.generation.load(Ordering::Acquire) == id {
                 if let Err(error) = result {
                     state.error = Some(error);
                     drag = None;
                     state.motion = None;
                 }
-                state.busy = drag.is_some();
+                state.busy = drag.is_some() || state.job.is_some();
             }
         }
         if let Some(motion) = motion
             && let Some((id, active)) = &drag
             && *id == motion.id
-            && shared.generation.load(Ordering::Acquire) == *id
+            && (motion.finished || shared.generation.load(Ordering::Acquire) == *id)
         {
             let mut result = active.follow(POINT {
                 x: motion.point.0,
                 y: motion.point.1,
             });
             if motion.finished && result.is_ok() {
-                while active.pending()
-                    && shared.generation.load(Ordering::Acquire) == *id
-                    && !shared.stopped.load(Ordering::Acquire)
-                {
+                // Once released (motion.finished), the drag is committed: drain pending
+                // updates without reverting them if a new action or exit arrives.
+                while active.pending() && !shared.stopped.load(Ordering::Acquire) {
                     if let Err(error) = active.status() {
                         result = Err(error);
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                if shared.generation.load(Ordering::Acquire) != *id {
-                    let _ = active.cancel();
-                }
                 if result.is_ok() {
                     result = active.status();
                 }
+            } else if !motion.finished && result.is_err() {
+                // Restore all remaining participating windows when a mid-drag update fails.
+                let _ = active.cancel();
             }
             if motion.finished || result.is_err() {
                 drag = None;
-                let mut state = shared.state.lock().unwrap();
+                let mut state = lock(&shared.state);
                 if shared.generation.load(Ordering::Acquire) == motion.id {
                     state.error = result.err();
                 }
                 state.busy = state.job.is_some();
             }
-        }
-        if drag.is_none() {
-            let mut state = shared.state.lock().unwrap();
-            state.busy = state.job.is_some();
         }
     }
 }

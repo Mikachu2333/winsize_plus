@@ -18,6 +18,7 @@ struct Job {
     handle: usize,
     rect: Rect,
     generation: u64,
+    enqueued: Instant,
 }
 #[derive(Default)]
 struct State {
@@ -25,12 +26,15 @@ struct State {
     order: VecDeque<usize>,
     owners: HashMap<usize, u64>,
     active: Option<(usize, u64, Instant)>,
-    error: Option<(u64, String)>,
+    errors: HashMap<u64, String>,
     retired: bool,
 }
 struct Lane {
     state: Mutex<State>,
     wake: Condvar,
+}
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 type Key = (u32, u32);
 static LANES: OnceLock<Mutex<HashMap<Key, Weak<Lane>>>> = OnceLock::new();
@@ -42,10 +46,10 @@ fn lane(key: Key) -> Result<Arc<Lane>, String> {
     let mut lanes = LANES
         .get_or_init(Default::default)
         .lock()
-        .map_err(|e| e.to_string())?;
+        .unwrap_or_else(|e| e.into_inner());
     lanes.retain(|_, lane| lane.strong_count() != 0);
     if let Some(lane) = lanes.get(&key).and_then(Weak::upgrade)
-        && !lane.state.lock().unwrap().retired
+        && !lock_mutex(&lane.state).retired
     {
         return Ok(lane);
     }
@@ -66,12 +70,12 @@ fn lane(key: Key) -> Result<Arc<Lane>, String> {
             }
             loop {
                 let job = {
-                    let mut state = worker.state.lock().unwrap();
+                    let mut state = lock_mutex(&worker.state);
                     while state.latest.is_empty() {
                         let (next, timeout) = worker
                             .wake
                             .wait_timeout(state, Duration::from_secs(2))
-                            .unwrap();
+                            .unwrap_or_else(|e| e.into_inner());
                         state = next;
                         if timeout.timed_out()
                             && state.latest.is_empty()
@@ -81,8 +85,12 @@ fn lane(key: Key) -> Result<Arc<Lane>, String> {
                             return;
                         }
                     }
-                    let handle = state.order.pop_front().unwrap();
-                    let job = state.latest.remove(&handle).unwrap();
+                    let Some(handle) = state.order.pop_front() else {
+                        continue;
+                    };
+                    let Some(job) = state.latest.remove(&handle) else {
+                        continue;
+                    };
                     if state.owners.get(&handle) != Some(&job.generation) {
                         continue;
                     }
@@ -90,27 +98,38 @@ fn lane(key: Key) -> Result<Arc<Lane>, String> {
                     job
                 };
                 let hwnd = job.handle as HWND;
-                let result = unsafe {
-                    let mut pid = 0;
-                    let thread = GetWindowThreadProcessId(hwnd, &mut pid);
-                    if (pid, thread) != key || IsWindow(hwnd) == 0 || IsHungAppWindow(hwnd) != 0 {
-                        Err("Linked window unavailable / 联动窗口不可用".into())
-                    } else {
-                        desktop::check(SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            job.rect.x,
-                            job.rect.y,
-                            job.rect.width,
-                            job.rect.height,
-                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-                        ))
+                let result = if job.enqueued.elapsed() > WAIT_LIMIT {
+                    // Never teleport a window back to a stale queued rect after a long hang.
+                    Err("Linked resize timed out / 联动缩放响应超时".into())
+                } else {
+                    unsafe {
+                        let mut pid = 0;
+                        let thread = GetWindowThreadProcessId(hwnd, &mut pid);
+                        if (pid, thread) != key || IsWindow(hwnd) == 0 || IsHungAppWindow(hwnd) != 0
+                        {
+                            Err("Linked window unavailable / 联动窗口不可用".into())
+                        } else {
+                            desktop::check(SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                job.rect.x,
+                                job.rect.y,
+                                job.rect.width,
+                                job.rect.height,
+                                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                            ))
+                        }
                     }
                 };
-                let mut state = worker.state.lock().unwrap();
+                let mut state = lock_mutex(&worker.state);
                 state.active = None;
                 if let Err(error) = result {
-                    state.error = Some((job.generation, error));
+                    if state.errors.len() >= 16
+                        && let Some(&oldest) = state.errors.keys().min()
+                    {
+                        state.errors.remove(&oldest);
+                    }
+                    state.errors.entry(job.generation).or_insert(error);
                 }
             }
         })
@@ -130,11 +149,9 @@ impl Updates {
         })
     }
     pub fn status(&self) -> Result<(), String> {
-        for lane in self.lanes.lock().unwrap().iter() {
-            let state = lane.state.lock().unwrap();
-            if let Some((generation, error)) = &state.error
-                && *generation == self.generation
-            {
+        for lane in lock_mutex(&self.lanes).iter() {
+            let state = lock_mutex(&lane.state);
+            if let Some(error) = state.errors.get(&self.generation) {
                 return Err(error.clone());
             }
             if state.active.is_some_and(|(_, generation, at)| {
@@ -152,11 +169,14 @@ impl Updates {
     }
     pub fn submit(&self, positions: Vec<(usize, Rect)>) -> Result<(), String> {
         self.status()?;
-        self.replace(positions)
+        self.dispatch(positions, false)
+    }
+    pub fn cancel_replace(&self, positions: Vec<(usize, Rect)>) -> Result<(), String> {
+        self.dispatch(positions, true)
     }
     pub fn pending(&self) -> bool {
-        self.lanes.lock().unwrap().iter().any(|lane| {
-            let state = lane.state.lock().unwrap();
+        lock_mutex(&self.lanes).iter().any(|lane| {
+            let state = lock_mutex(&lane.state);
             state.active.is_some_and(|(_, id, _)| id == self.generation)
                 || state
                     .latest
@@ -164,23 +184,41 @@ impl Updates {
                     .any(|job| job.generation == self.generation)
         })
     }
-    pub fn replace(&self, positions: Vec<(usize, Rect)>) -> Result<(), String> {
+    fn dispatch(&self, positions: Vec<(usize, Rect)>, best_effort: bool) -> Result<(), String> {
+        let now = Instant::now();
         let mut groups: HashMap<Key, Vec<Job>> = HashMap::new();
+        let mut first_error = None;
         for (handle, rect) in positions {
             let mut pid = 0;
             let thread = unsafe { GetWindowThreadProcessId(handle as HWND, &mut pid) };
             if thread == 0 {
-                return Err("Linked window closed / 联动窗口已关闭".into());
+                let err = "Linked window closed / 联动窗口已关闭".to_owned();
+                if best_effort {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+                return Err(err);
             }
             groups.entry((pid, thread)).or_default().push(Job {
                 handle,
                 rect,
                 generation: self.generation,
+                enqueued: now,
             });
         }
+        // Resolve every lane before mutating any queue so normal submits are all-or-nothing.
+        let mut resolved = Vec::with_capacity(groups.len());
         for (key, jobs) in groups {
-            let target = lane(key)?;
-            let mut state = target.state.lock().unwrap();
+            match lane(key) {
+                Ok(target) => resolved.push((target, jobs)),
+                Err(error) if best_effort => {
+                    first_error.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for (target, jobs) in resolved {
+            let mut state = lock_mutex(&target.state);
             for job in jobs {
                 if state
                     .owners
@@ -197,11 +235,11 @@ impl Updates {
             }
             target.wake.notify_one();
             drop(state);
-            let mut used = self.lanes.lock().unwrap();
+            let mut used = lock_mutex(&self.lanes);
             if !used.iter().any(|old| Arc::ptr_eq(old, &target)) {
                 used.push(target);
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }

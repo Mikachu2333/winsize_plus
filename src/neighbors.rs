@@ -272,6 +272,10 @@ impl Hint {
             crate::input::edge_cursor(None);
             return Ok(());
         };
+        let dpi = desktop::screen(point, 0).map_or(96, |d| d.dpi);
+        let seam = ((4 * dpi + 48) / 96).max(2);
+        let half_seam = seam / 2;
+        let stroke = ((2 * dpi + 48) / 96).max(1);
         let group = connected(&self.links, seed);
         let mut rectangles = group
             .iter()
@@ -279,16 +283,16 @@ impl Hint {
                 let l = &self.links[i];
                 match l.axis {
                     Axis::X => Rect {
-                        x: l.coordinate as i32 - 2,
+                        x: l.coordinate as i32 - half_seam,
                         y: l.start as i32,
-                        width: 4,
+                        width: seam,
                         height: (l.end - l.start) as i32,
                     },
                     Axis::Y => Rect {
                         x: l.start as i32,
-                        y: l.coordinate as i32 - 2,
+                        y: l.coordinate as i32 - half_seam,
                         width: (l.end - l.start) as i32,
-                        height: 4,
+                        height: seam,
                     },
                 }
             })
@@ -303,7 +307,6 @@ impl Hint {
         }
         for index in members {
             let r = self.windows[index].rect;
-            let stroke = 2;
             rectangles.extend([
                 Rect {
                     x: r.x,
@@ -380,11 +383,12 @@ impl Drag {
             return Ok(None);
         };
         let axis = links[seed].axis;
-        let mut sides = Vec::new();
+        let mut sides: Vec<(usize, bool)> = Vec::new();
         for i in connected(&links, seed) {
-            for pair in [(links[i].before, true), (links[i].after, false)] {
-                if !sides.contains(&pair) {
-                    sides.push(pair);
+            for (index, before) in [(links[i].before, true), (links[i].after, false)] {
+                // Prevent a narrow (<= 2*GAP) window from being added on both sides of the seam.
+                if !sides.iter().any(|&(existing, _)| existing == index) {
+                    sides.push((index, before));
                 }
             }
         }
@@ -396,13 +400,15 @@ impl Drag {
             if remaining.is_zero() {
                 return Err("Resize limit queries timed out / 尺寸约束查询超时".into());
             }
-            let window = windows[index].clone();
+            let mut window = windows[index].clone();
             let (outer, frame) = desktop::bounds(window.hwnd)?;
+            // Keep outer and frame from the same bounds() query so border offsets never skew.
+            window.rect = frame;
             let border = match axis {
-                Axis::X => outer.width - frame.width,
-                Axis::Y => outer.height - frame.height,
+                Axis::X => outer.width.saturating_sub(frame.width),
+                Axis::Y => outer.height.saturating_sub(frame.height),
             };
-            let mut info = MINMAXINFO::default();
+            let mut info = desktop::default_minmax_info(window.hwnd);
             let mut reply = 0;
             // SAFETY: WM_GETMINMAXINFO is system-marshalled; the stack buffer lives until the bounded send returns.
             unsafe {
@@ -432,9 +438,9 @@ impl Drag {
                 window,
                 outer,
                 before,
-                min: i64::from((min - border).max(1)),
+                min: i64::from(min.saturating_sub(border).max(1)),
                 max: if max > 0 {
-                    i64::from((max - border).max(1))
+                    i64::from(max.saturating_sub(border).max(1))
                 } else {
                     i64::from(i32::MAX)
                 },
@@ -495,7 +501,7 @@ impl Drag {
     }
     pub fn cancel(&self) -> Result<(), String> {
         self.last_delta.set(None);
-        self.updates.replace(
+        self.updates.cancel_replace(
             self.members
                 .iter()
                 .map(|m| (m.window.hwnd as usize, m.outer))
