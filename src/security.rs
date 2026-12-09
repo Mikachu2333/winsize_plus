@@ -51,27 +51,75 @@ fn integrity(process: HANDLE) -> Result<u32, String> {
         Ok(*GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)))
     }
 }
+fn token_elevated(token: HANDLE) -> std::io::Result<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = 0;
+    // SAFETY: token is live and the output buffer matches TOKEN_ELEVATION.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+fn token_elevation_type(token: HANDLE) -> std::io::Result<TOKEN_ELEVATION_TYPE> {
+    let mut kind = 0;
+    let mut size = 0;
+    // SAFETY: token is live and the output buffer matches TOKEN_ELEVATION_TYPE.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&mut kind as *mut TOKEN_ELEVATION_TYPE).cast(),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(kind)
+}
+
+/// Whether `token` is elevated without a UAC split half (for example, the built-in
+/// Administrator account with Admin Approval Mode disabled, or UAC disabled).
+pub fn token_unsplit_elevated(token: HANDLE) -> std::io::Result<bool> {
+    Ok(token_elevated(token)? && token_elevation_type(token)? == TokenElevationTypeDefault)
+}
+
 pub fn process_elevated(process: HANDLE) -> Result<bool, String> {
     unsafe {
         let mut token = null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return Err(err());
         }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0;
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        let error = err();
+        let result = token_elevated(token).map_err(|error| error.to_string());
         CloseHandle(token);
-        if result == 0 {
-            return Err(error);
+        result
+    }
+}
+
+/// Whether `process` is elevated as the full half of a UAC split token.
+pub fn process_split_elevated(process: HANDLE) -> Result<bool, String> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(err());
         }
-        Ok(elevation.TokenIsElevated != 0)
+        let result = (|| {
+            Ok(token_elevated(token)? && token_elevation_type(token)? == TokenElevationTypeFull)
+        })()
+        .map_err(|error: std::io::Error| error.to_string());
+        CloseHandle(token);
+        result
     }
 }
 static LOWERING_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -94,17 +142,9 @@ pub fn can_lower() -> bool {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
-        let mut kind = 0;
-        let mut size = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevationType,
-            (&mut kind as *mut TOKEN_ELEVATION_TYPE).cast(),
-            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-            &mut size,
-        );
+        let kind = token_elevation_type(token);
         CloseHandle(token);
-        ok != 0 && kind == TokenElevationTypeFull
+        matches!(kind, Ok(kind) if kind == TokenElevationTypeFull)
     }
 }
 
@@ -256,6 +296,26 @@ fn user_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_and_unsplit_elevation_partition_elevated_tokens() {
+        let current = unsafe { GetCurrentProcess() };
+        let is_elevated = process_elevated(current).unwrap();
+        let is_split = process_split_elevated(current).unwrap();
+        let mut token = null_mut();
+        assert_ne!(
+            unsafe { OpenProcessToken(current, TOKEN_QUERY, &mut token) },
+            0
+        );
+        let is_unsplit = token_unsplit_elevated(token).unwrap();
+        unsafe {
+            CloseHandle(token);
+        }
+        assert_eq!(is_elevated, is_split || is_unsplit);
+        assert!(!(is_split && is_unsplit));
+        if !is_elevated {
+            assert!(!can_lower());
+        }
+    }
     #[test]
     fn configuration_mutex_can_be_reopened_with_only_required_rights() {
         let first = config_mutex().unwrap();

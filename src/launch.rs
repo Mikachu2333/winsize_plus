@@ -17,7 +17,9 @@ impl Drop for Apartment {
 }
 
 fn shell(exe: &Path, parameters: &str) -> Result<(), String> {
-    // Refuse to delegate to an elevated shell, which would preserve administrator rights.
+    // Refuse to delegate to a split-elevated shell, which would preserve administrator rights
+    // when an ordinary desktop token should exist. Built-in Administrator (with Admin Approval
+    // Mode disabled) and UAC-disabled sessions have no ordinary token at all.
     unsafe {
         use windows_sys::Win32::{
             Foundation::CloseHandle, System::Threading::*, UI::WindowsAndMessaging::*,
@@ -28,9 +30,9 @@ fn shell(exe: &Path, parameters: &str) -> Result<(), String> {
         if process.is_null() {
             return Err(crate::desktop::err());
         }
-        let elevated = crate::security::process_elevated(process);
+        let split_elevated = crate::security::process_split_elevated(process);
         CloseHandle(process);
-        if elevated? {
+        if split_elevated? {
             return Err("Desktop shell is elevated / 桌面外壳以管理员权限运行".into());
         }
     }

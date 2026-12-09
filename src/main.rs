@@ -194,16 +194,22 @@ fn launch(elevate: bool) -> Result<(), String> {
     launch_resident(elevate, false)
 }
 
+fn effective_elevation(requested: bool, current_elevated: bool, can_lower: bool) -> bool {
+    requested || (current_elevated && !can_lower)
+}
+
 fn launch_resident(elevate: bool, reopen: bool) -> Result<(), String> {
+    let current_elevated = security::elevated();
+    let target_elevated = effective_elevation(elevate, current_elevated, security::can_lower());
     let handoff = handoff::Parent::new()?;
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let parameters = format!(
         "--resident-handoff {} {} {}",
         handoff.id,
-        u8::from(elevate),
+        u8::from(target_elevated),
         u8::from(reopen)
     );
-    let process = if elevate && !security::elevated() {
+    let process = if target_elevated && !current_elevated {
         let exe = desktop::wide(&exe);
         let parameters = desktop::wide(&parameters);
         // SAFETY: strings outlive the call and the process handle gains one owner.
@@ -225,7 +231,7 @@ fn launch_resident(elevate: bool, reopen: bool) -> Result<(), String> {
             }
             Some(OwnedHandle::from_raw_handle(info.hProcess))
         }
-    } else if !elevate && security::elevated() {
+    } else if !target_elevated && current_elevated {
         launch::unelevated(&exe, &parameters)?
     } else {
         Some(OwnedHandle::from(
@@ -585,6 +591,15 @@ mod tests {
             "\"C:\\Program Files\\WinSizeP\\\\\""
         );
         assert_eq!(super::quote_argument("a\"b"), "\"a\\\"b\"");
+    }
+    #[test]
+    fn effective_elevation_keeps_unsplit_elevated_sessions_elevated() {
+        assert!(!super::effective_elevation(false, false, false));
+        assert!(super::effective_elevation(true, false, false));
+        assert!(!super::effective_elevation(false, true, true));
+        assert!(super::effective_elevation(true, true, true));
+        assert!(super::effective_elevation(false, true, false));
+        assert!(super::effective_elevation(true, true, false));
     }
 }
 

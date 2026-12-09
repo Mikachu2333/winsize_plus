@@ -72,6 +72,77 @@ fn ordinary(token: HANDLE) -> io::Result<bool> {
     }
 }
 
+fn desktop_token_allowed(is_ordinary: bool, is_unsplit_elevated: bool) -> bool {
+    is_ordinary || is_unsplit_elevated
+}
+
+/// Accept an ordinary (non-elevated, medium-or-lower integrity) token, or an
+/// elevated token that has no UAC split half (the built-in Administrator account
+/// with Admin Approval Mode disabled, or UAC disabled).
+fn desktop_token_usable(token: HANDLE) -> io::Result<bool> {
+    let is_ordinary = ordinary(token)?;
+    let is_unsplit = !is_ordinary && crate::security::token_unsplit_elevated(token)?;
+    Ok(desktop_token_allowed(is_ordinary, is_unsplit))
+}
+
+fn token_user(token: HANDLE) -> io::Result<Vec<usize>> {
+    let mut length = 0;
+    // SAFETY: querying the required size first; pointer-aligned storage holds TOKEN_USER.
+    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length) };
+    if length < size_of::<TOKEN_USER>() as u32 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            storage.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(storage)
+}
+
+fn same_user(first: HANDLE, second: HANDLE) -> io::Result<bool> {
+    let first = token_user(first)?;
+    let second = token_user(second)?;
+    // SAFETY: both buffers contain valid TOKEN_USER structures while EqualSid runs.
+    unsafe {
+        let a = (*(first.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let b = (*(second.as_ptr() as *const TOKEN_USER)).User.Sid;
+        Ok(IsValidSid(a) != 0 && IsValidSid(b) != 0 && EqualSid(a, b) != 0)
+    }
+}
+
+fn direct_launch_allowed(
+    current_ordinary: bool,
+    current_unsplit: bool,
+    target_unsplit: bool,
+    is_same_user: bool,
+) -> bool {
+    current_ordinary || (current_unsplit && target_unsplit && is_same_user)
+}
+
+fn can_launch_directly(current: HANDLE, target: HANDLE) -> io::Result<bool> {
+    if ordinary(current)? {
+        return Ok(true);
+    }
+    let current_unsplit = crate::security::token_unsplit_elevated(current)?;
+    let target_unsplit = current_unsplit && crate::security::token_unsplit_elevated(target)?;
+    let is_same_user = target_unsplit && same_user(current, target)?;
+    Ok(direct_launch_allowed(
+        false,
+        current_unsplit,
+        target_unsplit,
+        is_same_user,
+    ))
+}
+
 fn can_impersonate(token: HANDLE) -> io::Result<bool> {
     let mut kind = 0;
     let mut length = 0;
@@ -123,7 +194,7 @@ fn shell_token() -> io::Result<Option<OwnedHandle>> {
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     let shell = token(process.as_raw_handle())?;
-    if ordinary(shell.as_raw_handle())? {
+    if desktop_token_usable(shell.as_raw_handle())? {
         Ok(Some(shell))
     } else {
         Err(io::Error::new(
@@ -320,16 +391,13 @@ pub fn open(path: &Path) -> Result<(), String> {
         .map_err(|e| error(path, &e))
 }
 
-/// Start a process with the same ordinary identity used for configuration access.
+/// Start a process with the same desktop user identity used for configuration access.
 pub fn launch(exe: &Path, parameters: &str) -> Result<OwnedHandle, String> {
     use std::os::windows::process::CommandExt;
     let user_token = normal_token().map_err(|e| e.to_string())?;
-    if ordinary(
-        token(unsafe { GetCurrentProcess() })
-            .map_err(|e| e.to_string())?
-            .as_raw_handle(),
-    )
-    .map_err(|e| e.to_string())?
+    let current = token(unsafe { GetCurrentProcess() }).map_err(|e| e.to_string())?;
+    if can_launch_directly(current.as_raw_handle(), user_token.as_raw_handle())
+        .map_err(|e| e.to_string())?
     {
         return std::process::Command::new(exe)
             .raw_arg(parameters)
@@ -384,14 +452,24 @@ mod tests {
     #[test]
     fn configuration_worker_has_an_ordinary_token_and_does_not_change_the_caller() {
         let before = crate::security::elevated();
-        let worker = run(|| unsafe {
+        let unsplit = crate::security::token_unsplit_elevated(
+            token(unsafe { GetCurrentProcess() })
+                .unwrap()
+                .as_raw_handle(),
+        )
+        .unwrap();
+        let worker = run(move || unsafe {
             let mut token = null_mut();
             assert_ne!(
                 OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token),
                 0
             );
             let token = OwnedHandle::from_raw_handle(token);
-            ordinary(token.as_raw_handle()).unwrap()
+            if unsplit {
+                desktop_token_usable(token.as_raw_handle()).unwrap()
+            } else {
+                ordinary(token.as_raw_handle()).unwrap()
+            }
         })
         .unwrap();
         assert!(worker);
@@ -401,6 +479,28 @@ mod tests {
             Err("expected failure")
         );
         assert!(run(|| 42).is_ok());
+    }
+
+    #[test]
+    fn unsplit_elevated_desktop_token_is_accepted_without_weakening_split_or_ots_checks() {
+        assert!(desktop_token_allowed(true, false));
+        assert!(desktop_token_allowed(false, true));
+        assert!(!desktop_token_allowed(false, false));
+
+        // Ordinary processes always launch directly.
+        assert!(direct_launch_allowed(true, false, false, false));
+        // Built-in Administrator (Admin Approval Mode off) or UAC off: same unsplit user.
+        assert!(direct_launch_allowed(false, true, true, true));
+        // Over-the-shoulder built-in Administrator on an ordinary user's desktop must NOT launch directly.
+        assert!(!direct_launch_allowed(false, true, false, false));
+        assert!(!direct_launch_allowed(false, true, true, false));
+        // Split-token elevated process must never launch directly.
+        assert!(!direct_launch_allowed(false, false, false, true));
+        assert!(!direct_launch_allowed(false, false, true, true));
+
+        let current = token(unsafe { GetCurrentProcess() }).unwrap();
+        let copy = duplicate(current.as_raw_handle(), TokenImpersonation).unwrap();
+        assert!(same_user(current.as_raw_handle(), copy.as_raw_handle()).unwrap());
     }
 
     #[test]
@@ -489,7 +589,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(attempts, 4);
-        assert!(ordinary(selected.as_raw_handle()).unwrap());
+        if crate::security::can_lower() {
+            assert!(ordinary(selected.as_raw_handle()).unwrap());
+        } else {
+            assert!(desktop_token_usable(selected.as_raw_handle()).unwrap());
+        }
         let impersonation = duplicate(selected.as_raw_handle(), TokenImpersonation).unwrap();
         std::thread::scope(|scope| {
             scope
