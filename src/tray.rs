@@ -7,7 +7,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -56,14 +56,15 @@ impl Drop for MenuPump {
     }
 }
 
-fn icon() -> Result<HICON, String> {
+fn icon_for_dpi(dpi: u32) -> Result<HICON, String> {
+    let dpi = dpi.max(96);
     let handle = unsafe {
         LoadImageW(
             GetModuleHandleW(null()),
             APP_ICON,
             IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
             LR_DEFAULTCOLOR,
         )
     };
@@ -72,6 +73,23 @@ fn icon() -> Result<HICON, String> {
     } else {
         Ok(handle)
     }
+}
+
+fn current_icon(hwnd: HWND, fallback: HICON) -> HICON {
+    let stored = unsafe { GetPropW(hwnd, w!("TrayIcon")) } as HICON;
+    if stored.is_null() { fallback } else { stored }
+}
+
+fn reload_icon(hwnd: HWND, dpi: u32) -> Option<HICON> {
+    let fresh = icon_for_dpi(dpi).ok()?;
+    unsafe {
+        let previous = SetPropW(hwnd, w!("TrayIcon"), fresh as HANDLE);
+        if previous == 0 {
+            DestroyIcon(fresh);
+            return None;
+        }
+    }
+    Some(fresh)
 }
 
 fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -89,7 +107,7 @@ fn add(hwnd: HWND, icon: HICON) -> Result<(), String> {
     data.uCallbackMessage = CALLBACK;
     data.hIcon = icon;
     let mut tip = [0u16; 128];
-    for (unit, value) in tip
+    for (unit, value) in tip[..127]
         .iter_mut()
         .zip(crate::identity::VERSION_TEXT.encode_utf16())
     {
@@ -136,19 +154,46 @@ unsafe extern "system" fn taskbar_event(
     taskbar_created: usize,
     icon: usize,
 ) -> LRESULT {
-    if message as usize == taskbar_created || (message == WM_TIMER && wp == REGISTER_TIMER) {
-        let _ = register_or_retry(hwnd, || add(hwnd, icon as HICON));
+    if message == WM_DPICHANGED
+        || message as usize == taskbar_created
+        || (message == WM_TIMER && wp == REGISTER_TIMER)
+    {
+        let dpi = if message == WM_DPICHANGED {
+            (wp & 0xffff) as u32
+        } else {
+            unsafe { GetDpiForWindow(hwnd) }
+        };
+        let previous = current_icon(hwnd, icon as HICON);
+        let active = if (message == WM_DPICHANGED || message as usize == taskbar_created)
+            && let Some(fresh) = reload_icon(hwnd, dpi)
+        {
+            if previous != icon as HICON && !previous.is_null() {
+                unsafe {
+                    DestroyIcon(previous);
+                }
+            }
+            fresh
+        } else {
+            previous
+        };
+        let _ = register_or_retry(hwnd, || add(hwnd, active));
         return 0;
     }
     if message == CALLBACK {
         let event = lp as u32 & 0xffff;
-        if matches!(event, WM_CONTEXTMENU | WM_RBUTTONUP | NIN_KEYSELECT) {
-            let anchor = if event == WM_RBUTTONUP {
-                -1
-            } else {
-                wp as isize
-            };
-            unsafe { PostThreadMessageW(GetCurrentThreadId(), MENU, 0, anchor) };
+        let icon_id = (lp as u32 >> 16) & 0xffff;
+        // Under NOTIFYICON_VERSION_4, Explorer sends both WM_RBUTTONUP and WM_CONTEXTMENU
+        // on right-click. Handle only WM_CONTEXTMENU and NIN_KEYSELECT, and verify icon_id
+        // on live tray HWNDs to reject spoofed lower-IL messages with wrong payload.
+        if matches!(event, WM_CONTEXTMENU | NIN_KEYSELECT) && (hwnd.is_null() || icon_id == 1) {
+            let flags = usize::from(event == NIN_KEYSELECT);
+            unsafe {
+                if hwnd.is_null() {
+                    PostThreadMessageW(GetCurrentThreadId(), MENU, flags, wp as isize);
+                } else {
+                    PostMessageW(hwnd, MENU, flags, wp as isize);
+                }
+            }
         }
         return 0;
     }
@@ -172,7 +217,6 @@ impl Tray {
             if message == 0 {
                 return Err(err());
             }
-            let icon = icon()?;
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("STATIC"),
@@ -188,10 +232,15 @@ impl Tray {
                 null(),
             );
             if hwnd.is_null() {
-                let problem = err();
-                DestroyIcon(icon);
-                return Err(problem);
+                return Err(err());
             }
+            let icon = match icon_for_dpi(GetDpiForWindow(hwnd)) {
+                Ok(icon) => icon,
+                Err(problem) => {
+                    DestroyWindow(hwnd);
+                    return Err(problem);
+                }
+            };
             if SetWindowSubclass(hwnd, Some(taskbar_event), message as usize, icon as usize) == 0 {
                 let problem = err();
                 DestroyWindow(hwnd);
@@ -214,6 +263,7 @@ impl Tray {
         &self,
         cfg: &Config,
         paused: bool,
+        flags: usize,
         anchor: isize,
         mut tick: impl FnMut(),
     ) -> Result<Option<&'static str>, String> {
@@ -262,44 +312,66 @@ impl Tray {
             ("", ""),
             ("quit", cfg.tr("Exit", "退出")),
         ];
+        let keyboard_activated = flags & 1 != 0;
+        let use_icon_rect = flags & 2 != 0;
         let mut point = POINT {
             x: anchor as i16 as i32,
             y: (anchor >> 16) as i16 as i32,
         };
         unsafe {
-            if point.x == -1 && point.y == -1 {
-                let mut rect = RECT::default();
-                let id = NOTIFYICONIDENTIFIER {
-                    cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                    hWnd: self.hwnd,
-                    uID: 1,
-                    ..Default::default()
-                };
-                point = if Shell_NotifyIconGetRect(&id, &mut rect) >= 0 {
+            let mut icon_rect = RECT::default();
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let has_rect = Shell_NotifyIconGetRect(&id, &mut icon_rect) >= 0;
+            if use_icon_rect {
+                point = if has_rect {
                     POINT {
-                        x: rect.left,
-                        y: rect.top,
+                        x: icon_rect.left,
+                        y: icon_rect.top,
                     }
                 } else {
                     desktop::cursor()?
                 };
+            } else if has_rect {
+                // Clamp the anchor near the icon/taskbar monitor to prevent spoofed off-screen coordinates.
+                if let Ok(screen) = desktop::screen(
+                    POINT {
+                        x: icon_rect.left,
+                        y: icon_rect.top,
+                    },
+                    0,
+                ) {
+                    point.x = point
+                        .x
+                        .clamp(screen.full.x, screen.full.x + screen.full.width);
+                    point.y = point
+                        .y
+                        .clamp(screen.full.y, screen.full.y + screen.full.height);
+                }
             }
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return Err(err());
             }
             for (index, (_, label)) in entries.iter().enumerate() {
-                if AppendMenuW(
-                    menu,
-                    if label.is_empty() {
-                        MF_SEPARATOR
+                let mut text = wide(label);
+                let item = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_FTYPE | if label.is_empty() { 0 } else { MIIM_STRING },
+                    fType: if label.is_empty() {
+                        MFT_SEPARATOR
                     } else {
-                        MF_STRING
+                        MFT_STRING
                     },
-                    index + 1,
-                    wide(label).as_ptr(),
-                ) == 0
-                {
+                    wID: (index + 1) as u32,
+                    dwTypeData: text.as_mut_ptr(),
+                    ..Default::default()
+                };
+                if InsertMenuItemW(menu, index as u32, 1, &item) == 0 {
                     let problem = err();
                     DestroyMenu(menu);
                     return Err(problem);
@@ -317,7 +389,9 @@ impl Tray {
             );
             DestroyMenu(menu);
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            Shell_NotifyIconW(NIM_SETFOCUS, &notify_data(self.hwnd));
+            if keyboard_activated && id == 0 && GetForegroundWindow() == self.hwnd {
+                Shell_NotifyIconW(NIM_SETFOCUS, &notify_data(self.hwnd));
+            }
             Ok(id
                 .checked_sub(1)
                 .and_then(|index| entries.get(index as usize))
@@ -331,6 +405,10 @@ impl Drop for Tray {
         unsafe {
             KillTimer(self.hwnd, REGISTER_TIMER);
             RemoveWindowSubclass(self.hwnd, Some(taskbar_event), self.taskbar_created);
+            let active = RemovePropW(self.hwnd, w!("TrayIcon")) as HICON;
+            if !active.is_null() && active != self.icon {
+                DestroyIcon(active);
+            }
             Shell_NotifyIconW(NIM_DELETE, &notify_data(self.hwnd));
             DestroyIcon(self.icon);
             DestroyWindow(self.hwnd);
@@ -415,26 +493,24 @@ mod tests {
             for event in [
                 NIN_SELECT,
                 WM_LBUTTONUP,
+                WM_RBUTTONUP,
                 NIN_KEYSELECT,
                 WM_CONTEXTMENU,
-                WM_RBUTTONUP,
             ] {
                 let position = (40 << 16) | 30;
-                taskbar_event(null_mut(), CALLBACK, position, event as isize, 0, 0);
-                let received = PeekMessageW(&mut message, null_mut(), MENU, MENU, PM_REMOVE) != 0;
-                assert_eq!(
-                    received,
-                    matches!(event, NIN_KEYSELECT | WM_CONTEXTMENU | WM_RBUTTONUP)
+                taskbar_event(
+                    null_mut(),
+                    CALLBACK,
+                    position,
+                    (1 << 16) | event as isize,
+                    0,
+                    0,
                 );
+                let received = PeekMessageW(&mut message, null_mut(), MENU, MENU, PM_REMOVE) != 0;
+                assert_eq!(received, matches!(event, NIN_KEYSELECT | WM_CONTEXTMENU));
                 if received {
-                    assert_eq!(
-                        message.lParam,
-                        if event == WM_RBUTTONUP {
-                            -1
-                        } else {
-                            position as isize
-                        }
-                    );
+                    assert_eq!(message.wParam, usize::from(event == NIN_KEYSELECT));
+                    assert_eq!(message.lParam, position as isize);
                 }
             }
         }
@@ -453,7 +529,7 @@ mod tests {
         let mut released = false;
         let mut faded = false;
         let result = tray
-            .menu(&cfg, false, -1, || {
+            .menu(&cfg, false, 2, 0, || {
                 if !released {
                     cast.mouse(2, crate::mouse_cast::RELEASE, point, &cfg)
                         .unwrap();

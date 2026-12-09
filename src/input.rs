@@ -22,7 +22,6 @@ use windows_sys::Win32::{
 
 pub const ARMED: u32 = WM_APP + 1;
 pub const ACTION: u32 = WM_APP + 2;
-pub const TYPE: u32 = WM_APP + 3;
 pub const CLICK: u32 = WM_APP + 4;
 pub const MOVE: u32 = WM_APP + 5;
 pub const CANCEL: u32 = WM_APP + 6;
@@ -85,14 +84,12 @@ enum Mode {
     #[default]
     Idle,
     Wait,
-    Command,
 }
 #[derive(Default)]
 struct Input {
     paused: bool,
     mode: Mode,
     native_text: usize,
-    edge_cursor: u8,
     alt_mask: u8,
     gesture_mask: u8,
     gesture_target: HWND,
@@ -106,7 +103,6 @@ struct Input {
     tap: Option<(u32, u32)>,
     second: bool,
     bound: [u64; 4],
-    command: [u64; 4],
     eaten: [u64; 4],
     guides: bool,
     preview_tracking: bool,
@@ -209,8 +205,9 @@ fn receive_event() -> Option<QueuedEvent> {
             Some(event)
         })?;
     }
-    // Leave a wakeup for any backlog after an outer loop's bounded drain, even
-    // when a modal loop already consumed all original wakeup messages.
+    Some(event)
+}
+fn post_wake() {
     DRIVER.with_borrow(|driver| {
         if let Some(driver) = driver {
             unsafe {
@@ -218,7 +215,6 @@ fn receive_event() -> Option<QueuedEvent> {
             }
         }
     });
-    Some(event)
 }
 fn event_message(event: QueuedEvent) -> MSG {
     CURRENT_TIME.with(|time| time.set(Some(event.at)));
@@ -238,10 +234,12 @@ pub fn take_event_time() -> Instant {
 }
 pub fn has_pending_events() -> bool {
     if DEFERRED.with_borrow(|events| !events.is_empty()) {
+        post_wake();
         return true;
     }
     if let Some(event) = receive_event() {
         DEFERRED.with_borrow_mut(|events| events.push_back(event));
+        post_wake();
         return true;
     }
     false
@@ -249,10 +247,16 @@ pub fn has_pending_events() -> bool {
 struct EventTime(Option<Instant>);
 impl EventTime {
     fn new(ticks: u32) -> Self {
+        let now = Instant::now();
+        // Guard against synthetic ticks==0 and slight kernel/GetTickCount skew
+        // wrapping to ~49.7 days (u32::MAX ms) on Fast Startup systems.
         let elapsed = unsafe { GetTickCount() }.wrapping_sub(ticks);
-        let at = Instant::now()
-            .checked_sub(Duration::from_millis(u64::from(elapsed)))
-            .unwrap_or_else(Instant::now);
+        let at = if ticks == 0 || elapsed > 10_000 {
+            now
+        } else {
+            now.checked_sub(Duration::from_millis(u64::from(elapsed)))
+                .unwrap_or(now)
+        };
         Self(HOOK_TIME.with(|time| time.replace(Some(at))))
     }
 }
@@ -265,25 +269,29 @@ pub fn next_event() -> Option<MSG> {
     let (deferred, more) =
         DEFERRED.with_borrow_mut(|events| (events.pop_front(), !events.is_empty()));
     if more {
-        DRIVER.with_borrow(|driver| {
-            if let Some(driver) = driver {
-                unsafe {
-                    PostMessageW(driver.window, WAKE, 0, 0);
-                }
-            }
-        });
+        post_wake();
     }
     deferred.or_else(receive_event).map(event_message)
 }
 /// Native menus pump HWND messages but cannot run ordinary application actions.
 /// Drain only annotation data and preserve every other event for the outer loop.
 pub fn next_annotation_event() -> Option<MSG> {
+    let mut deferred_any = false;
     for _ in 0..64 {
-        let event = receive_event()?;
+        let Some(event) = receive_event() else {
+            break;
+        };
         if matches!(event.message, CAST_KEY | CAST_MOUSE) {
+            if deferred_any {
+                post_wake();
+            }
             return Some(event_message(event));
         }
         DEFERRED.with_borrow_mut(|deferred| deferred.push_back(event));
+        deferred_any = true;
+    }
+    if deferred_any {
+        post_wake();
     }
     None
 }
@@ -464,14 +472,19 @@ impl Input {
     }
     fn reconcile_keys(&mut self, down: impl Fn(u32) -> bool) -> bool {
         let physical = u8::from(down(LEFT)) | (u8::from(down(RIGHT)) << 1);
+        let fg = unsafe { GetForegroundWindow() };
+        // If focus crossed into a higher-integrity/secure desktop (UAC/elevated window),
+        // even consumed second-Alt or drag releases can be lost permanently.
+        let across_boundary = !fg.is_null() && !crate::security::can_control_window(fg);
         // A consumed second Alt-down is intentionally absent from async state.
-        // Reconcile only ordinary Alt holds; intercepted sequences end on their hook up-event.
-        let missing_alt = if self.second {
+        // Reconcile ordinary Alt holds, or any held state after crossing a UIPI boundary.
+        let missing_alt = if self.second && !across_boundary {
             0
         } else {
             self.pressed & !physical
         };
-        if missing_alt != 0 {
+        let lost_drag = across_boundary && self.drag.is_some();
+        if missing_alt != 0 || lost_drag {
             self.pressed &= physical;
             if self.pressed & (self.alt_mask | self.gesture_mask) == 0 {
                 self.cancel_hold();
@@ -479,11 +492,12 @@ impl Input {
             self.tap = None;
             self.last_tap = None;
             self.second = false;
-            if self.pressed == 0 {
+            if self.pressed == 0 || lost_drag {
                 self.mask_alt_menu = false;
                 self.target_allowed = false;
                 self.mode = Mode::Idle;
                 self.drag = None;
+                self.centered_button = None;
             }
         }
         // Consumed key-downs do not update GetAsyncKeyState. Their release masks
@@ -510,7 +524,7 @@ impl Input {
                 );
             }
         }
-        missing_alt != 0
+        missing_alt != 0 || lost_drag
     }
     fn update_mouse(&mut self) -> Result<(), String> {
         // Alt transitions, configuration and recovery all refresh this subscription.
@@ -581,6 +595,14 @@ impl Input {
         if self.native_text != 0 && unsafe { GetForegroundWindow() } as usize == self.native_text {
             if !down && matches!(key, LEFT | RIGHT) {
                 self.pressed &= if key == LEFT { !1 } else { !2 };
+                if self.pressed == 0 {
+                    self.mask_alt_menu = false;
+                }
+                if self.pressed & (self.gesture_mask | self.alt_mask) == 0 {
+                    self.cancel_hold();
+                }
+                self.second = false;
+                let _ = self.update_mouse();
             }
             return false;
         }
@@ -636,11 +658,12 @@ impl Input {
                 if self.pressed & side != 0 {
                     return self.second;
                 }
-                if self.pressed == 0 && self.mode == Mode::Idle {
+                let configured_side = side & (self.gesture_mask | self.alt_mask) != 0;
+                if self.pressed == 0 && self.mode == Mode::Idle && configured_side {
                     self.select_target(unsafe { GetForegroundWindow() });
                 }
-                let start_hold = self.pressed & (self.gesture_mask | self.alt_mask) == 0
-                    && side & (self.gesture_mask | self.alt_mask) != 0;
+                let start_hold =
+                    self.pressed & (self.gesture_mask | self.alt_mask) == 0 && configured_side;
                 self.pressed |= side;
                 // SAFETY: querying modifier state uses only valid virtual-key codes.
                 let unmodified = unsafe {
@@ -713,8 +736,11 @@ impl Input {
             return false;
         }
         if self.mode == Mode::Idle {
-            // Ordinary Alt shortcuts (for example Alt+Tab) abandon the pending preview.
-            if self.pressed != 0 {
+            // Ordinary Alt shortcuts (for example Alt+Tab) abandon an active/pending preview,
+            // without disrupting unrelated overlays or European AltGr keystrokes.
+            if self.pressed & (self.alt_mask | self.gesture_mask) != 0
+                && (self.hold_started.is_some() || self.hold_active || self.preview_tracking)
+            {
                 self.cancel_hold();
                 post(CANCEL, 0, 0);
             }
@@ -729,39 +755,13 @@ impl Input {
                 }
                 let bound = self.bound[index] & flag != 0;
                 self.cancel_hold();
-                self.mode = if self.command[index] & flag != 0 {
-                    Mode::Command
-                } else {
-                    Mode::Idle
-                };
+                self.mode = Mode::Idle;
                 if bound {
                     post(ACTION, key as usize, 0)
                 } else {
                     post(CANCEL, 0, 0)
                 }
                 bound || key == VK_ESCAPE as u32
-            }
-            Mode::Command => {
-                let shifted = unsafe { GetAsyncKeyState(VK_SHIFT as i32) < 0 };
-                let code = match key {
-                    0x41..=0x5a => key + 32,
-                    0x30..=0x39 | 8 | 13 | 27 | 32 => key,
-                    0xbd => {
-                        if shifted {
-                            95
-                        } else {
-                            45
-                        }
-                    }
-                    _ => 0,
-                };
-                if code != 0 {
-                    post(TYPE, code as usize, 0)
-                }
-                if matches!(code, 13 | 27) {
-                    self.mode = Mode::Idle
-                }
-                true
             }
             Mode::Idle => false,
         };
@@ -807,16 +807,29 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let key = if data.vkCode == VK_PROCESSKEY.into() {
-                match data.scanCode {
-                    0x29 => 0xc0,
-                    0x0c => 0xbd,
-                    0x0d => 0xbb,
-                    0x2b => 0xdc,
-                    0x27 => 0xba,
-                    0x33 => 0xbc,
-                    0x34 => 0xbe,
-                    0x35 => 0xbf,
-                    _ => MapVirtualKeyW(data.scanCode, MAPVK_VSC_TO_VK_EX),
+                let scan = data.scanCode
+                    | if data.flags & LLKHF_EXTENDED != 0 {
+                        0xe000
+                    } else {
+                        0
+                    };
+                let layout =
+                    GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()));
+                let mapped = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout);
+                if mapped != 0 {
+                    mapped
+                } else {
+                    match data.scanCode {
+                        0x29 => 0xc0,
+                        0x0c => 0xbd,
+                        0x0d => 0xbb,
+                        0x2b => 0xdc,
+                        0x27 => 0xba,
+                        0x33 => 0xbc,
+                        0x34 => 0xbe,
+                        0x35 => 0xbf,
+                        _ => data.vkCode,
+                    }
                 }
             } else if data.vkCode == VK_PACKET.into() {
                 char::from_u32(data.scanCode)
@@ -937,15 +950,18 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             });
             if tip_window != 0 {
-                if wp as u32 == WM_MOUSEWHEEL
-                    && PostMessageW(
+                if wp as u32 == WM_MOUSEWHEEL {
+                    let pos =
+                        ((data.pt.x as u16 as usize) | ((data.pt.y as u16 as usize) << 16)) as isize;
+                    if PostMessageW(
                         tip_window as HWND,
                         WM_MOUSEWHEEL,
                         data.mouseData as usize,
-                        0,
+                        pos,
                     ) != 0
-                {
-                    return 1;
+                    {
+                        return 1;
+                    }
                 }
                 return CallNextHookEx(null_mut(), code, wp, lp);
             }
@@ -1012,6 +1028,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             if input.preview_tracking && input.mode == Mode::Wait {
                                 input.mode = Mode::Idle;
                                 input.cancel_hold();
+                                if let Some(drag) = &mut input.drag {
+                                    drag.canceled = true;
+                                }
                                 post(CANCEL, 0, 0);
                             }
                             false
@@ -1019,13 +1038,6 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         _ => false,
                     })
             });
-            let edge = INPUT.with(|cell| cell.try_borrow().map_or(0, |input| input.edge_cursor));
-            if wp as u32 == WM_MOUSEMOVE && edge != 0 {
-                SetCursor(LoadCursorW(
-                    null_mut(),
-                    if edge == 1 { IDC_SIZEWE } else { IDC_SIZENS },
-                ));
-            }
             if eaten {
                 return 1;
             }
@@ -1261,7 +1273,6 @@ pub fn edge_cursor(axis: Option<crate::neighbors::Axis>) {
     if LAST.with(|last| last.replace(value)) == value {
         return;
     }
-    let _ = queue_hook(move || INPUT.with_borrow_mut(|input| input.edge_cursor = value));
     unsafe {
         SetCursor(LoadCursorW(
             null_mut(),
@@ -1327,15 +1338,11 @@ pub fn configure(cfg: &Config) -> Result<(), String> {
             input.add_button = add_button;
             input.apply_button = apply_button;
             input.double_ms = double_ms;
-            input.command = [0; 4];
             input.bound = [0; 4];
             input.cast_toggles = [0; 4];
             for (key, action) in &keys {
                 let (index, flag) = bit(*key);
                 input.bound[index] |= flag;
-                if action == "command" {
-                    input.command[index] |= flag;
-                }
                 if matches!(action.as_str(), "mousecast" | "keycast") {
                     input.cast_toggles[index] |= flag;
                 }
@@ -1344,7 +1351,29 @@ pub fn configure(cfg: &Config) -> Result<(), String> {
         })
     })?
 }
+fn clear_pending_queues() {
+    DEFERRED.with_borrow_mut(VecDeque::clear);
+    INBOX.with_borrow(|inbox| {
+        if let Some(inbox) = inbox {
+            for _ in inbox.try_iter() {}
+        }
+    });
+    DISPLAY_PENDING.with(|pending| pending.set(false));
+    EVENTS.with_borrow(|events| {
+        if let Some(events) = events {
+            events.movement.queued.store(false, Ordering::Release);
+            if let Ok(mut scroll) = events.scroll.lock() {
+                *scroll = PendingScroll::default();
+            }
+        }
+    });
+}
 pub fn set_paused(paused: bool) -> Result<(), String> {
+    if !paused {
+        // When resuming, drain and reset stale latches BEFORE re-installing live hooks
+        // so fresh hook events arriving right after resume are never discarded or stalled.
+        clear_pending_queues();
+    }
     on_hook(move || {
         INPUT.with_borrow_mut(|input| {
             if input.paused == paused {
@@ -1386,24 +1415,11 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
             Ok(())
         })
     })??;
-    DEFERRED.with_borrow_mut(VecDeque::clear);
-    INBOX.with_borrow(|inbox| {
-        if let Some(inbox) = inbox {
-            for _ in inbox.try_iter() {}
-        }
-    });
-    // A discarded MOVE or SCROLL_READY leaves its "already queued" latch set, and
-    // nothing else clears it: pointer tracking and wheel marks would stay dead after
-    // resuming. Reset after draining so a concurrent hook event cannot be lost.
-    DISPLAY_PENDING.with(|pending| pending.set(false));
-    EVENTS.with_borrow(|events| {
-        if let Some(events) = events {
-            events.movement.queued.store(false, Ordering::Release);
-            if let Ok(mut scroll) = events.scroll.lock() {
-                *scroll = PendingScroll::default();
-            }
-        }
-    });
+    if paused {
+        // When pausing, hooks are already uninstalled: drain and reset latches afterward
+        // so no residual MOVE or SCROLL_READY latch remains stuck set.
+        clear_pending_queues();
+    }
     Ok(())
 }
 pub struct Hooks {
@@ -1498,19 +1514,23 @@ impl Hooks {
                     KEYBOARD_HOOK.with(|slot| slot.set(hook));
                     let _ = ready.send(Ok(()));
                     let mut heartbeat = std::time::Instant::now();
+                    let mut retry_hook: Option<std::time::Instant> = None;
                     'pump: loop {
                         if worker_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if heartbeat.elapsed() > Duration::from_millis(750)
-                            && !INPUT.with_borrow(|input| input.paused)
-                        {
+                        let need_recovery = heartbeat.elapsed() > Duration::from_millis(750)
+                            || retry_hook.is_some_and(|when| when.elapsed() >= Duration::from_secs(1));
+                        if need_recovery && !INPUT.with_borrow(|input| input.paused) {
                             // Windows may silently remove low-level hooks after a long stall.
                             // Re-arm on this owning thread and abandon incomplete gestures.
                             let mut recovered = false;
                             INPUT.with_borrow_mut(|input| {
                                 KEYBOARD_HOOK.with(|slot| {
-                                    UnhookWindowsHookEx(slot.get());
+                                    let old = slot.get();
+                                    if !old.is_null() {
+                                        UnhookWindowsHookEx(old);
+                                    }
                                     let hook = SetWindowsHookExW(
                                         WH_KEYBOARD_LL,
                                         Some(keyboard),
@@ -1527,6 +1547,7 @@ impl Hooks {
                                 input.reset_gesture();
                                 recovered &= input.update_mouse().is_ok();
                             });
+                            retry_hook = (!recovered).then(std::time::Instant::now);
                             worker_movement.queued.store(false, Ordering::Release);
                             post(RECOVERED, usize::from(recovered), 0);
                         }
@@ -1593,6 +1614,7 @@ impl Hooks {
         let worker = match worker {
             Ok(worker) => worker,
             Err(error) => {
+                EVENTS.with_borrow_mut(|events| *events = None);
                 unsafe {
                     DestroyWindow(window);
                 }
@@ -1800,7 +1822,7 @@ pub(super) mod tests {
                     assert!(!input.region_wheel());
                 }
                 input.drag = None;
-                input.mode = Mode::Command;
+                input.mode = Mode::Idle;
                 assert!(!input.region_wheel());
                 input.mode = Mode::Wait;
             });
@@ -2177,7 +2199,7 @@ pub(super) mod tests {
         on_hook(|| {
             INPUT.with_borrow_mut(|input| {
                 input.cast_keys = true;
-                input.mode = Mode::Command;
+                input.mode = Mode::Wait;
                 input.pressed = 1;
                 input.hold_active = true;
                 let (index, flag) = bit(MENU_MASK_KEY as u32);
@@ -2201,7 +2223,7 @@ pub(super) mod tests {
                     0
                 );
             }
-            INPUT.with_borrow(|input| assert!(input.mode == Mode::Command && input.hold_active));
+            INPUT.with_borrow(|input| assert!(input.mode == Mode::Wait && input.hold_active));
         })
         .unwrap();
         assert!(next_event().is_none());

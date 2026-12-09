@@ -58,7 +58,6 @@ struct App {
     preview: Preview,
     neighbors: crate::neighbors::Hint,
     held_window: Option<HWND>,
-    preview_latched: bool,
     expired_selection: bool,
     selection_suspended: Option<Duration>,
     selection_hint: String,
@@ -67,7 +66,6 @@ struct App {
     preview_check: Option<Instant>,
     window: HWND,
     drag: Option<desktop::operations::Drag>,
-    command: String,
     hide: Option<Instant>,
     reload: Option<Instant>,
     snapshot: Option<Vec<u8>>,
@@ -89,21 +87,19 @@ impl App {
         self.held_window = None;
         self.preview_until = None;
         self.preview_check = None;
-        self.preview_latched = false;
         self.selection_suspended = None;
         self.selection_hint.clear();
         self.selection_paint = None;
         self.preview.hide();
         input::track_preview(false)
     }
-    fn begin_alt_preview(&mut self, window: HWND, _latched: bool) -> Result<(), String> {
+    fn begin_alt_preview(&mut self, window: HWND) -> Result<(), String> {
         self.operations.cancel();
         self.close_prompt_without_focus();
         self.close_preview()?;
         self.clear();
         self.window = window;
         self.held_window = Some(window);
-        self.preview_latched = true;
         self.expired_selection = false;
         self.refresh_preview()?;
         if self.cfg.target_marker {
@@ -256,6 +252,7 @@ impl App {
         }
     }
     fn clear(&mut self) {
+        self.close_prompt_without_focus();
         self.hide = None;
         self.overlay.hide_tip()
     }
@@ -313,7 +310,7 @@ impl App {
             self.keycast = cfg.keycast.enabled;
         }
         self.cast.clear();
-        if self.mousecast {
+        if self.mousecast && !self.paused {
             self.cast.prepare_mouse(desktop::cursor()?, &cfg)?;
         }
         let preserve_session = !restart && self.cfg.same_interaction(&cfg);
@@ -383,7 +380,6 @@ impl App {
                 input::set_paused(paused)?;
                 self.paused = paused;
                 self.drag = None;
-                self.command.clear();
                 self.cast.clear();
                 self.close_preview()?;
                 self.overlay.guides(0, &self.cfg)?;
@@ -405,7 +401,7 @@ impl App {
                 } else {
                     self.keycast
                 };
-                if mouse && !self.mousecast {
+                if mouse && !self.mousecast && !self.paused {
                     self.cast.prepare_mouse(desktop::cursor()?, &self.cfg)?;
                 }
                 input::set_casting(mouse, keys)?;
@@ -436,12 +432,12 @@ impl App {
             "time" | "monitor" => self.status(action),
             "version" => self.notice(crate::identity::VERSION_TEXT),
             "help" => {
+                self.close_prompt_without_focus();
                 self.hide = None;
                 self.overlay.tip(&self.cfg.help_text(), &self.cfg)
             }
             "command" => {
                 self.close_prompt_without_focus();
-                self.command.clear();
                 self.hide = None;
                 let surface = self.overlay.command_surface(&self.cfg)?;
                 self.prompt =
@@ -495,7 +491,7 @@ impl App {
             }
             "borders" => {
                 input::arm(self.window)?;
-                self.begin_alt_preview(self.window, true)
+                self.begin_alt_preview(self.window)
             }
             name if self.cfg.presets.contains_key(name)
                 || matches!(name, "top" | "ignore" | "centerwindow" | "fullscreen") =>
@@ -529,9 +525,16 @@ impl App {
                 }
                 if name == "ignore" {
                     // Adopt our own write so the folder watcher does not reload it again
-                    // and replace this notice.
+                    // and replace this notice, while preserving effective elevation state.
+                    let effective_elevate = self.cfg.elevate;
                     let loaded = config::load_snapshot(&self.path, None)?;
                     self.cfg = loaded.config;
+                    if !crate::security::elevated()
+                        && self.cfg.elevate
+                        && crate::security::raise_was_declined()
+                    {
+                        self.cfg.elevate = effective_elevate;
+                    }
                     self.snapshot = Some(loaded.bytes);
                     self.notice(self.cfg.tr("Excluded", "已排除"))?;
                     input::configure(&self.cfg)?;
@@ -550,35 +553,6 @@ impl App {
                 self.cfg.tr("Unknown command", "未知命令")
             )),
         }
-    }
-    fn typed(&mut self, key: u32) -> Result<(), String> {
-        match key {
-            13 => {
-                let text = std::mem::take(&mut self.command);
-                let name = text.trim();
-                self.clear();
-                if name.is_empty() {
-                    return Ok(());
-                }
-                let action = self.cfg.action(name);
-                return self.act(&action);
-            }
-            27 => {
-                self.command.clear();
-                self.clear();
-                return Ok(());
-            }
-            8 => {
-                self.command.pop();
-            }
-            _ if self.command.len() < 80 => {
-                if let Some(ch) = char::from_u32(key) {
-                    self.command.push(ch)
-                }
-            }
-            _ => {}
-        }
-        self.overlay.tip(&format!(": {}▏", self.command), &self.cfg)
     }
     fn close_prompt(&mut self) {
         self.close_prompt_without_focus();
@@ -633,10 +607,16 @@ impl App {
     fn event(&mut self, msg: MSG) -> Result<(), String> {
         self.handle_event(msg)?;
         for _ in 0..64 {
+            if self.exit.is_some() {
+                break;
+            }
             let Some(event) = input::next_event() else {
                 break;
             };
             self.handle_event(event)?;
+        }
+        if self.exit.is_none() {
+            let _ = input::has_pending_events();
         }
         Ok(())
     }
@@ -754,7 +734,8 @@ impl App {
                 self.preview.tick(&self.cfg)
             }
             crate::tray::MENU => {
-                // Opening the menu changes focus and ends transient Alt previews.
+                // Opening the menu changes focus and ends transient Alt previews or prompt.
+                self.close_prompt_without_focus();
                 if self.preview_until.is_some() || self.preview_check.is_some() {
                     self.clear();
                     self.close_preview()?;
@@ -766,7 +747,7 @@ impl App {
                 let cfg = &self.cfg;
                 let mouse = self.mousecast;
                 let keys = self.keycast;
-                if let Some(action) = self.tray.menu(cfg, self.paused, msg.lParam, || {
+                if let Some(action) = self.tray.menu(cfg, self.paused, msg.wParam, msg.lParam, || {
                     // TrackPopupMenu owns the message loop until the menu closes.
                     if hide.is_some_and(|when| Instant::now() >= when) {
                         *hide = None;
@@ -803,8 +784,7 @@ impl App {
                 }
                 Ok(())
             }
-            input::ARMED => self.begin_alt_preview(msg.wParam as HWND, true),
-            input::ALT_HOLD => self.begin_alt_preview(msg.wParam as HWND, false),
+            input::ARMED | input::ALT_HOLD => self.begin_alt_preview(msg.wParam as HWND),
             input::ALT_RELEASE => Ok(()),
             input::CONFIRM => {
                 if self.preview.count() > 0 {
@@ -822,7 +802,6 @@ impl App {
                 }
                 Ok(())
             }
-            input::TYPE => self.typed(msg.wParam as u32),
             input::MOVE => {
                 let point = input::moved();
                 if self.mousecast {
@@ -1067,9 +1046,16 @@ pub fn run(
     fallback: &mut Option<Config>,
 ) -> Result<crate::ResidentExit, String> {
     unsafe {
-        let handle = CreateMutexW(null(), 0, crate::identity::mutex(false).as_ptr());
+        let mut handle = CreateMutexW(null(), 0, crate::identity::mutex(false).as_ptr());
+        if handle.is_null() && GetLastError() == ERROR_ACCESS_DENIED {
+            if running() {
+                return Ok(crate::ResidentExit::Quit);
+            }
+            // Previous elevated instance exited between CreateMutexW and OpenMutexW; retry once.
+            handle = CreateMutexW(null(), 0, crate::identity::mutex(false).as_ptr());
+        }
         if handle.is_null() {
-            if GetLastError() == ERROR_ACCESS_DENIED && running() {
+            if GetLastError() == ERROR_ACCESS_DENIED {
                 return Ok(crate::ResidentExit::Quit);
             }
             return Err(err());
@@ -1128,7 +1114,6 @@ pub fn run(
             preview: Preview::new().map_err(|e| format!("Preview / 初始化分区预览: {e}"))?,
             neighbors: crate::neighbors::Hint::default(),
             held_window: None,
-            preview_latched: false,
             expired_selection: false,
             selection_suspended: None,
             selection_hint: String::new(),
@@ -1137,7 +1122,6 @@ pub fn run(
             preview_check: None,
             window: null_mut(),
             drag: None,
-            command: String::new(),
             prompt: None,
             hide: None,
             reload: None,
@@ -1176,7 +1160,14 @@ pub fn run(
             let _ = app.notice(&problem);
         }
         loop {
+            if let Some(restart) = app.exit.take() {
+                *fallback = Some(app.cfg);
+                return Ok(restart);
+            }
             for _ in 0..64 {
+                if app.exit.is_some() {
+                    break;
+                }
                 let Some(event) = input::next_event() else {
                     break;
                 };
@@ -1184,6 +1175,11 @@ pub fn run(
                     let _ = app.notice(&problem);
                 }
             }
+            if let Some(restart) = app.exit.take() {
+                *fallback = Some(app.cfg);
+                return Ok(restart);
+            }
+            let _ = input::has_pending_events();
             if let Err(problem) = app.deadlines() {
                 let _ = app.notice(&problem);
             }
@@ -1304,7 +1300,6 @@ mod tests {
             preview: Preview::new().unwrap(),
             neighbors: crate::neighbors::Hint::default(),
             held_window: None,
-            preview_latched: false,
             expired_selection: false,
             selection_suspended: None,
             selection_hint: String::new(),
@@ -1313,7 +1308,6 @@ mod tests {
             preview_check: None,
             window: null_mut(),
             drag: None,
-            command: String::new(),
             prompt: None,
             hide: None,
             reload: None,
@@ -1338,11 +1332,10 @@ mod tests {
             height: 400,
         });
         app.marker.show(target.0).unwrap();
-        app.command = "pending command".into();
         app.act("pause").unwrap();
         assert!(app.paused);
         assert!(!app.marker.visible());
-        assert!(app.command.is_empty());
+        assert!(app.prompt.is_none());
         assert_eq!(app.overlay.tip_text(), "已暂停");
         app.handle_event(MSG {
             message: input::ACTION,
@@ -1367,7 +1360,7 @@ mod tests {
         let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
         let mut app = test_app();
         app.cfg.zh = true;
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         app.preview
             .toggle(
@@ -1475,7 +1468,7 @@ mod tests {
         let _dpi = crate::test_support::Dpi::new();
         let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
         let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         let area = desktop::screen(desktop::cursor().unwrap(), 0).unwrap().work;
         let point = POINT {
@@ -1515,7 +1508,7 @@ mod tests {
         assert_eq!(app.selection_suspended, Some(Duration::from_millis(500)));
         assert!(app.preview_until.is_none());
         // Use an empty new session so expiry cannot move an unrelated desktop window.
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         app.preview_until = Some(now);
         input::tests::enqueue_pointer_at(
@@ -1535,7 +1528,7 @@ mod tests {
     fn queued_pointer_down_uses_occurrence_time_and_late_input_cannot_reopen_session() {
         let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
         let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         let now = Instant::now();
         let deadline = now - Duration::from_millis(20);
@@ -1580,7 +1573,7 @@ mod tests {
         app.path = path.clone();
         let mut doc = config::help().parse::<toml_edit::DocumentMut>().unwrap();
         std::fs::write(&path, doc.to_string()).unwrap();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         let rect = crate::layout::Rect {
             x: 0,
@@ -1612,7 +1605,7 @@ mod tests {
     fn scrolling_selection_tips_never_changes_selection_deadlines() {
         let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
         let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         let deadline = app.preview_until;
         app.handle_event(MSG {
@@ -1644,7 +1637,7 @@ mod tests {
         let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
         let mut app = test_app();
         app.cfg.zh = true;
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         assert!(
             app.preview_until
@@ -1730,7 +1723,7 @@ mod tests {
         let _hooks = input::Hooks::escape_only().unwrap();
         let mut app = test_app();
         for expiry in [true, false] {
-            app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+            app.begin_alt_preview(unsafe { GetForegroundWindow() })
                 .unwrap();
             app.preview_until = expiry.then(Instant::now);
             if !expiry {
@@ -1797,7 +1790,6 @@ mod tests {
             preview: Preview::new().unwrap(),
             neighbors: crate::neighbors::Hint::default(),
             held_window: None,
-            preview_latched: false,
             expired_selection: false,
             selection_suspended: None,
             selection_hint: String::new(),
@@ -1806,7 +1798,6 @@ mod tests {
             preview_check: None,
             window: null_mut(),
             drag: None,
-            command: String::new(),
             prompt: None,
             hide: None,
             reload: None,
@@ -1892,7 +1883,6 @@ mod tests {
             preview: Preview::new().unwrap(),
             neighbors: crate::neighbors::Hint::default(),
             held_window: None,
-            preview_latched: false,
             expired_selection: false,
             selection_suspended: None,
             selection_hint: String::new(),
@@ -1901,7 +1891,6 @@ mod tests {
             preview_check: None,
             window: null_mut(),
             drag: None,
-            command: String::new(),
             prompt: None,
             hide: None,
             reload: None,
@@ -2352,7 +2341,7 @@ mod tests {
     fn wheel_backlog_cancels_without_rendering_intermediate_candidates() {
         let _hooks = input::Hooks::escape_only().unwrap();
         let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() }, false)
+        app.begin_alt_preview(unsafe { GetForegroundWindow() })
             .unwrap();
         let area = desktop::screen(desktop::cursor().unwrap(), 0).unwrap().work;
         let p = POINT {
