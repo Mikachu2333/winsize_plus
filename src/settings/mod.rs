@@ -499,6 +499,13 @@ impl Editor {
             self.clock.reset(cfg.fps);
         }
         self.cfg = cfg;
+        if self.cfg.crosshair_unified && self.axis != 0 {
+            if self.tab == 5 {
+                self.switch_page(5, 0)?;
+            } else {
+                self.axis = 0;
+            }
+        }
         if font_changed {
             self.refresh_display()?;
         }
@@ -853,10 +860,14 @@ impl Editor {
         }
         self.search.highlight = Some(target.clone());
         if !focus {
+            self.overlay.guides(0, &self.cfg)?;
             self.overlay.hide_tip();
             self.preview.hide();
             self.cast.clear();
             self.cast_next = None;
+            unsafe {
+                SetTimer(self.window.0, 1, 100, None);
+            }
             input::annotation_preview(false)?;
             input::track_preview(false)?;
         }
@@ -903,6 +914,7 @@ impl Editor {
                 ("shortcuts", "move_button") => Some(("shortcuts", "move_enabled")),
                 ("shortcuts", "resize_button") => Some(("shortcuts", "resize_enabled")),
                 ("shortcuts", "center_button") => Some(("shortcuts", "center_enabled")),
+                ("shortcuts" | "selection", _) => Some(("shortcuts", "mouse_enabled")),
                 _ => None,
             };
             focus_control = enabler
@@ -912,6 +924,15 @@ impl Editor {
                         .find(|row| row.field.section == section && row.field.key == key)
                 })
                 .map(|row| row.c(0))
+                .filter(|control| unsafe { IsWindowEnabled(*control) } != 0)
+                .or_else(|| {
+                    self.rows
+                        .iter()
+                        .find(|row| {
+                            row.field.section == "shortcuts" && row.field.key == "mouse_enabled"
+                        })
+                        .map(|row| row.c(0))
+                })
                 .unwrap_or(anchor);
         }
         unsafe {
@@ -2455,7 +2476,7 @@ impl Editor {
                 Kind::Color(format) => {
                     let channels: Vec<u8> = (3..3 + format.count())
                         .map(|slot| {
-                            caption(row.c(slot)).parse::<u8>().map_err(|_| {
+                            caption(row.c(slot)).trim().parse::<u8>().map_err(|_| {
                                 format!(
                                     "{} {}",
                                     format.label(),
@@ -2501,14 +2522,21 @@ impl Editor {
                         Self::selected_value(row, 0)
                     };
                     if name != *key {
+                        let taken = |existing: &str| {
+                            if section == "keys" {
+                                match (config::vk(existing), config::vk(&name)) {
+                                    (Some(current), Some(next)) => current == next,
+                                    _ => existing.eq_ignore_ascii_case(&name),
+                                }
+                            } else {
+                                config::command_name(existing) == config::command_name(&name)
+                            }
+                        };
                         if draft[section]
                             .as_table()
                             .unwrap()
                             .iter()
-                            .any(|(existing, _)| {
-                                existing != key
-                                    && config::command_name(existing) == config::command_name(&name)
-                            })
+                            .any(|(existing, _)| existing != key && taken(existing))
                         {
                             return Err(self.cfg.tr("Name already exists", "名称已存在").into());
                         }
@@ -2896,10 +2924,14 @@ impl Editor {
             return input::track_preview(false);
         }
         let guides = if self.tab == 5 && self.live {
-            match self.axis {
-                0 => 1,
-                1 => 2,
-                _ => 3,
+            if self.cfg.crosshair_unified {
+                3
+            } else {
+                match self.axis {
+                    0 => 1,
+                    1 => 2,
+                    _ => 0,
+                }
             }
         } else {
             0
@@ -2970,8 +3002,9 @@ impl Editor {
         let mut draft = self.doc.clone();
         let names: Vec<String> = match section {
             "keys" => (2..=24)
-                .filter(|n| !config::reserved_key(0x6f + n))
                 .map(|n| format!("F{n}"))
+                .chain(('A'..='Z').map(|ch| ch.to_string()))
+                .filter(|name| config::vk(name).is_some_and(|key| !config::reserved_key(key)))
                 .collect(),
             "presets" => (1..=999).map(|n| format!("Region{n}")).collect(),
             _ => (1..=999).map(|n| format!("Command{n}")).collect(),
@@ -2990,7 +3023,11 @@ impl Editor {
                     && (section != "presets"
                         || !self.cfg.commands.contains_key(&config::command_name(n)))
             })
-            .ok_or("No free name")?;
+            .ok_or_else(|| {
+                self.cfg
+                    .tr("No unused name is left", "没有可用的名称")
+                    .to_owned()
+            })?;
         let text = if section == "presets" {
             "10sw|10sh|80sw|80sh".to_owned()
         } else {
@@ -3010,7 +3047,10 @@ impl Editor {
         // The row is going away: its own unsaved, possibly invalid, edits must neither
         // block the deletion nor rename the entry that is about to be removed.
         self.dirty.remove(&index);
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.dirty.insert(index);
+            return Err(error);
+        }
         let mut draft = self.doc.clone();
         draft[&section].as_table_mut().unwrap().remove(&key);
         if section == "presets" {
@@ -3031,11 +3071,12 @@ impl Editor {
         self.commit_document(draft)
     }
     fn font_list(&mut self, index: usize, action: usize) -> Result<(), String> {
-        self.save()?;
-        let row = &self.rows[index];
+        let row = self.rows.get(index).ok_or("font_fallbacks")?;
         let section = row.field.section.clone();
         let key = row.field.key.clone();
         let selected = send(row.c(0), LB_GETCURSEL, 0, 0);
+        let picked = Self::selected_value(row, 3);
+        self.save()?;
         let mut draft = self.doc.clone();
         let array = draft[&section][&key]
             .as_array_mut()
@@ -3047,9 +3088,8 @@ impl Editor {
                     .tr("At most three fallback fonts", "最多添加三个回退字体")
                     .into());
             }
-            let name = Self::selected_value(row, 3);
-            if !array.iter().any(|font| font.as_str() == Some(&name)) {
-                array.push(name);
+            if !array.iter().any(|font| font.as_str() == Some(picked.as_str())) {
+                array.push(picked);
             }
         } else if selected >= 0 && (selected as usize) < array.len() {
             let selected = selected as usize;
@@ -3229,12 +3269,15 @@ impl Editor {
             Kind::Mapping if slot == 4 && event == BN_CLICKED => return self.delete(index),
             Kind::Mapping if slot == 6 && event == BN_CLICKED => {
                 let source = row.field.section.clone();
+                self.save()?;
+                let Some(row) = self.rows.get(index) else {
+                    return Ok(());
+                };
                 let name = if source == "presets" {
                     row.field.key.clone()
                 } else {
                     Self::selected_value(row, 0)
                 };
-                self.save()?;
                 let tab = if source == "presets" { 4 } else { 2 };
                 self.switch_page(tab, 0)?;
                 let normalized = config::command_name(&name);
@@ -3276,6 +3319,12 @@ impl Editor {
                 return Ok(());
             }
             Kind::Mapping if slot == 5 && event == BN_CLICKED => {
+                if row.field.section == "presets" {
+                    self.save()?;
+                }
+                let Some(row) = self.rows.get(index) else {
+                    return Ok(());
+                };
                 let name = if row.field.section == "presets" {
                     row.field.key.clone()
                 } else {
@@ -3904,6 +3953,13 @@ unsafe extern "system" fn control_proc(
             if message == WM_KILLFOCUS {
                 set_text(hint, &shortcut_caption(&caption(hwnd), false, zh));
             }
+            if matches!(message, WM_PASTE | WM_SETTEXT) {
+                let result = DefSubclassProc(hwnd, message, wp, lp);
+                if !hint.is_null() {
+                    set_text(hint, &shortcut_caption(&caption(hwnd), false, zh));
+                }
+                return result;
+            }
             if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
                 // Alt+F4 closes the window; recording must not swallow it.
                 if wp == 0x73 && GetKeyState(0x12) < 0 {
@@ -4165,7 +4221,7 @@ unsafe extern "system" fn control_proc(
                 let from = RemovePropW(hwnd, w!("DragIndex")) as usize;
                 ReleaseCapture();
                 let to = send(hwnd, LB_ITEMFROMPOINT, 0, lp);
-                if from > 0 && to >> 16 == 0 {
+                if from > 0 && to >> 16 == 0 && (from - 1) != (to as usize) {
                     let row = (GetDlgCtrlID(hwnd) - BASE) / STRIDE;
                     PostMessageW(
                         root as HWND,
@@ -4174,6 +4230,8 @@ unsafe extern "system" fn control_proc(
                         ((from - 1) | ((to as usize) << 16)) as isize,
                     );
                 }
+            } else if message == WM_CAPTURECHANGED {
+                RemovePropW(hwnd, w!("DragIndex"));
             }
         }
         DefSubclassProc(hwnd, message, wp, lp)
