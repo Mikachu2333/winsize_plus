@@ -2,7 +2,7 @@ use crate::fonts::Font;
 use crate::{config::Config, desktop, input, layout::Layout};
 use std::{
     cell::RefCell,
-    ptr::{null, null_mut},
+    ptr::{NonNull, null, null_mut},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -94,13 +94,26 @@ pub struct Prompt {
     pub window: HWND,
     edit: HWND,
     status: HWND,
-    appearance: Box<RefCell<Appearance>>,
+    appearance: NonNull<RefCell<Appearance>>,
     original_style: i32,
     original_ex_style: i32,
     pub token: usize,
 }
 impl Prompt {
     pub fn attach(window: HWND, cfg: &Config, target: HWND) -> Result<Self, String> {
+        let result = Self::attach_inner(window, cfg, target);
+        if result.is_err() {
+            // Clean up any shadow property set by Overlay::command_surface if attach failed early.
+            unsafe {
+                let shadow = RemovePropW(window, w!("CommandShadow"));
+                if !shadow.is_null() {
+                    ShowWindow(shadow, SW_HIDE);
+                }
+            }
+        }
+        result
+    }
+    fn attach_inner(window: HWND, cfg: &Config, target: HWND) -> Result<Self, String> {
         let screen = desktop::screen(desktop::cursor()?, 0)?;
         let font = Font::new(
             &cfg.font,
@@ -122,9 +135,10 @@ impl Prompt {
             brush: null_mut(),
         };
         style.update_colors();
-        let appearance = Box::new(RefCell::new(style));
+        let appearance = NonNull::new(Box::into_raw(Box::new(RefCell::new(style))))
+            .expect("Box::into_raw is non-null");
         // SAFETY: the overlay owns HWND. This attachment owns only its children
-        // and removes its subclass/properties before freeing the boxed appearance.
+        // and removes its subclass/properties before freeing the heap Appearance via Box::from_raw.
         unsafe {
             let instance = GetModuleHandleW(null());
             let original_style = GetWindowLongW(window, GWL_STYLE);
@@ -143,7 +157,7 @@ impl Prompt {
             desktop::check(SetPropW(
                 window,
                 w!("PromptAppearance"),
-                (&*prompt.appearance as *const RefCell<Appearance>) as HANDLE,
+                prompt.appearance.as_ptr() as HANDLE,
             ))?;
             desktop::check(SetPropW(window, w!("CommandToken"), token as HANDLE))?;
             desktop::check(SetWindowSubclass(window, Some(window_proc), 3, 0))?;
@@ -235,12 +249,12 @@ impl Prompt {
                 SendMessageW(
                     child,
                     WM_SETFONT,
-                    prompt.appearance.borrow().font.0 as usize,
+                    prompt.appearance.as_ref().borrow().font.0 as usize,
                     1,
                 );
             }
             SendMessageW(prompt.edit, EM_SETLIMITTEXT, 4096, 0);
-            layout(window, &prompt.appearance.borrow());
+            layout(window, &prompt.appearance.as_ref().borrow());
             sync_frame(window);
             RedrawWindow(
                 window,
@@ -300,6 +314,7 @@ impl Drop for Prompt {
             SetWindowLongW(self.window, GWL_STYLE, self.original_style);
             SetWindowLongW(self.window, GWL_EXSTYLE, self.original_ex_style);
             ShowWindow(self.window, SW_HIDE);
+            drop(Box::from_raw(self.appearance.as_ptr()));
         }
     }
 }
@@ -415,8 +430,9 @@ unsafe extern "system" fn window_proc(
         }
         if message == WM_WINDOWPOSCHANGED {
             let result = DefSubclassProc(hwnd, message, wp, lp);
-            if (*(lp as *const WINDOWPOS)).flags & (SWP_NOMOVE | SWP_NOSIZE)
-                != (SWP_NOMOVE | SWP_NOSIZE)
+            if lp != 0
+                && (*(lp as *const WINDOWPOS)).flags & (SWP_NOMOVE | SWP_NOSIZE)
+                    != (SWP_NOMOVE | SWP_NOSIZE)
             {
                 sync_frame(hwnd);
             }
@@ -498,16 +514,18 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                     drop(old);
-                    let r = &*(lp as *const RECT);
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
+                    if lp != 0 {
+                        let r = &*(lp as *const RECT);
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
                     return 0;
                 }
                 WM_THEMECHANGED | WM_SETTINGCHANGE => {
@@ -554,6 +572,7 @@ unsafe extern "system" fn edit_proc(
             WM_CHAR if matches!(wp, 13 | 27) => return 0,
             WM_SYSCHAR => return DefSubclassProc(hwnd, WM_CHAR, wp, lp),
             WM_NCDESTROY => {
+                RemovePropW(hwnd, w!("Composing"));
                 RemoveWindowSubclass(hwnd, Some(edit_proc), 1);
             }
             _ => {}
@@ -602,7 +621,7 @@ mod tests {
                     let mut bounds = RECT::default();
                     GetRgnBox(region, &mut bounds);
                     let dc = GetWindowDC(window);
-                    let background = prompt.appearance.borrow().background;
+                    let background = prompt.appearance.as_ref().borrow().background;
                     let border = crate::colors::tip_border(background);
                     let mut failures = Vec::new();
                     for y in bounds.top..bounds.bottom {
@@ -695,10 +714,13 @@ mod tests {
         let n = unsafe { GetWindowTextW(label, text.as_mut_ptr(), 1024) };
         let text = String::from_utf16_lossy(&text[..n as usize]);
         assert!(text.contains("屏幕") || text.contains("Screen"));
-        assert_eq!(prompt.appearance.borrow().background, cfg.colors[2]);
+        assert_eq!(
+            unsafe { prompt.appearance.as_ref() }.borrow().background,
+            cfg.colors[2]
+        );
         assert_eq!(
             unsafe { SendMessageW(prompt.edit, WM_GETFONT, 0, 0) } as usize,
-            prompt.appearance.borrow().font.0 as usize
+            unsafe { prompt.appearance.as_ref() }.borrow().font.0 as usize
         );
         let error = "A detailed error line\n".repeat(100);
         prompt.error(&error);
@@ -707,7 +729,7 @@ mod tests {
             error.encode_utf16().count()
         );
         assert!(unsafe { GetWindowLongW(prompt.status, GWL_STYLE) } as u32 & WS_VSCROLL != 0);
-        let before = prompt.appearance.borrow().font.height();
+        let before = unsafe { prompt.appearance.as_ref() }.borrow().font.height();
         let rect = RECT {
             left: 100,
             top: 100,
@@ -722,7 +744,7 @@ mod tests {
                 (&rect as *const RECT) as isize,
             );
         }
-        assert!(prompt.appearance.borrow().font.height() >= before);
+        assert!(unsafe { prompt.appearance.as_ref() }.borrow().font.height() >= before);
         unsafe {
             SendMessageW(prompt.status, WM_KEYDOWN, 27, 1);
         }

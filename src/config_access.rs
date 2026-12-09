@@ -65,10 +65,18 @@ fn ordinary(token: HANDLE) -> io::Result<bool> {
         let sid = (*(storage.as_ptr() as *const TOKEN_MANDATORY_LABEL))
             .Label
             .Sid;
-        if IsValidSid(sid) == 0 || *GetSidSubAuthorityCount(sid) == 0 {
+        if sid.is_null() || IsValidSid(sid) == 0 {
             return Err(io::Error::other("Invalid integrity SID"));
         }
-        Ok(*GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid) - 1)) <= 0x2000)
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return Err(io::Error::other("Invalid integrity SID"));
+        }
+        let authority = GetSidSubAuthority(sid, u32::from(*count_ptr - 1));
+        if authority.is_null() {
+            return Err(io::Error::other("Invalid integrity SID"));
+        }
+        Ok(*authority <= 0x2000)
     }
 }
 
@@ -115,7 +123,11 @@ fn same_user(first: HANDLE, second: HANDLE) -> io::Result<bool> {
     unsafe {
         let a = (*(first.as_ptr() as *const TOKEN_USER)).User.Sid;
         let b = (*(second.as_ptr() as *const TOKEN_USER)).User.Sid;
-        Ok(IsValidSid(a) != 0 && IsValidSid(b) != 0 && EqualSid(a, b) != 0)
+        Ok(!a.is_null()
+            && !b.is_null()
+            && IsValidSid(a) != 0
+            && IsValidSid(b) != 0
+            && EqualSid(a, b) != 0)
     }
 }
 
@@ -217,6 +229,7 @@ fn linked_token(current: HANDLE) -> io::Result<Option<OwnedHandle>> {
             &mut length,
         )
     } != 0
+        && !linked.LinkedToken.is_null()
     {
         let linked = unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) };
         // Without SeTcbPrivilege this can be an identification-only token. It cannot

@@ -243,49 +243,61 @@ impl Renderer {
                 right: image.width,
                 bottom: image.height,
             };
-            if self.target.is_none() {
-                self.target = Some(
-                    self.draw
-                        .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: dpi as f32,
-                            dpiY: dpi as f32,
-                            ..Default::default()
-                        })
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-            let target = self.target.as_ref().unwrap();
-            let result = (|| -> windows::core::Result<()> {
-                target.BindDC(HDC(image.dc), &bounds)?;
-                target.SetDpi(dpi as f32, dpi as f32);
-                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                let brush = target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: (color & 255) as f32 / 255.0,
-                        g: ((color >> 8) & 255) as f32 / 255.0,
-                        b: ((color >> 16) & 255) as f32 / 255.0,
-                        a: 1.0,
-                    },
-                    None,
-                )?;
-                target.BeginDraw();
-                target.Clear(Some(&D2D1_COLOR_F::default()));
-                target.DrawTextLayout(
-                    Vector2::new(left as f32 / scale, top as f32 / scale),
-                    &layout,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-                target.EndDraw(None, None)
-            })();
-            if let Err(error) = result {
-                self.target = None; // Discard device resources; the next render can recreate them.
-                return Err(error.to_string());
+            const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
+                windows::core::HRESULT(0x8899_000Cu32 as i32);
+            let mut attempt = 0;
+            loop {
+                if self.target.is_none() {
+                    self.target = Some(
+                        self.draw
+                            .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                },
+                                dpiX: dpi as f32,
+                                dpiY: dpi as f32,
+                                ..Default::default()
+                            })
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let target = self.target.as_ref().unwrap();
+                let result = (|| -> windows::core::Result<()> {
+                    target.BindDC(HDC(image.dc), &bounds)?;
+                    target.SetDpi(dpi as f32, dpi as f32);
+                    target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    let brush = target.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: (color & 255) as f32 / 255.0,
+                            g: ((color >> 8) & 255) as f32 / 255.0,
+                            b: ((color >> 16) & 255) as f32 / 255.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )?;
+                    target.BeginDraw();
+                    target.Clear(Some(&D2D1_COLOR_F::default()));
+                    target.DrawTextLayout(
+                        Vector2::new(left as f32 / scale, top as f32 / scale),
+                        &layout,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    target.EndDraw(None, None)
+                })();
+                match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        self.target = None; // Discard device resources; recreate on retry/next call.
+                        if error.code() == D2DERR_RECREATE_TARGET && attempt == 0 {
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(error.to_string());
+                    }
+                }
             }
             GdiFlush();
             Ok(image)
@@ -324,8 +336,11 @@ impl Image {
             };
             let mut bits = null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bitmap.is_null() {
+            if bitmap.is_null() || bits.is_null() {
                 let error = desktop::err();
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
                 DeleteDC(dc);
                 return Err(error);
             }

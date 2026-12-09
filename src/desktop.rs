@@ -61,7 +61,7 @@ pub struct Display {
 }
 pub fn display(monitor: HMONITOR) -> Result<Display, String> {
     let epoch = display_epoch();
-    let context = unsafe { GetThreadDpiAwarenessContext() } as isize;
+    let context = unsafe { GetThreadDpiAwarenessContext() };
     if let Some(cached) = DISPLAY_CACHE.with_borrow_mut(|cache| {
         if cache.0 != epoch {
             cache.0 = epoch;
@@ -70,21 +70,32 @@ pub fn display(monitor: HMONITOR) -> Result<Display, String> {
         cache
             .1
             .iter()
-            .find(|(handle, dpi, _)| *handle == monitor as usize && *dpi == context)
+            .find(|(handle, dpi, _)| {
+                *handle == monitor as usize
+                    && unsafe {
+                        AreDpiAwarenessContextsEqual(*dpi as DPI_AWARENESS_CONTEXT, context) != 0
+                    }
+            })
             .map(|(_, _, display)| display.clone())
     }) {
         return Ok(cached);
     }
     let result = query_display(monitor)?;
-    DISPLAY_CACHE
-        .with_borrow_mut(|cache| cache.1.push((monitor as usize, context, result.clone())));
+    DISPLAY_CACHE.with_borrow_mut(|cache| {
+        cache
+            .1
+            .push((monitor as usize, context as isize, result.clone()))
+    });
     Ok(result)
 }
 fn query_display(monitor: HMONITOR) -> Result<Display, String> {
     unsafe {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        check(GetMonitorInfoW(monitor, &mut info.monitorInfo))?;
+        SetLastError(ERROR_SUCCESS);
+        // SAFETY: pass a pointer derived from the full MONITORINFOEXW so GetMonitorInfoW
+        // can write szDevice past MONITORINFO without violating subobject provenance.
+        check(GetMonitorInfoW(monitor, from_mut(&mut info).cast()))?;
         let device = String::from_utf16_lossy(
             &info.szDevice[..info
                 .szDevice
@@ -96,30 +107,15 @@ fn query_display(monitor: HMONITOR) -> Result<Display, String> {
             .trim_start_matches(r"\\.\DISPLAY")
             .parse()
             .map_err(|_| format!("Unknown display device / 未知屏幕设备: {device}"))?;
-        // A hidden window on the monitor has the same PerMonitorV2 context as
-        // the actual UI. GetDpiForMonitor must not be used in that context.
-        let probe = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            windows_sys::core::w!("STATIC"),
-            std::ptr::null(),
-            WS_POPUP | WS_DISABLED,
-            info.monitorInfo.rcMonitor.left,
-            info.monitorInfo.rcMonitor.top,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            std::ptr::null(),
-        );
-        if probe.is_null() {
-            return Err(err());
-        }
-        let dpi = GetDpiForWindow(probe);
-        DestroyWindow(probe);
-        if dpi == 0 {
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
+            && dpi_x != 0
+        {
+            dpi_x
+        } else {
             return Err("Cannot determine monitor DPI / 无法读取屏幕 DPI".into());
-        }
+        };
         Ok(Display {
             work: rect(info.monitorInfo.rcWork),
             full: rect(info.monitorInfo.rcMonitor),
@@ -141,6 +137,7 @@ unsafe extern "system" fn enum_monitor(
 pub fn displays() -> Result<Vec<Display>, String> {
     let mut monitors = Vec::<HMONITOR>::new();
     unsafe {
+        SetLastError(ERROR_SUCCESS);
         check(EnumDisplayMonitors(
             null_mut(),
             std::ptr::null(),
@@ -177,7 +174,7 @@ fn pid(hwnd: HWND) -> u32 {
     id
 }
 fn class(hwnd: HWND) -> String {
-    let mut buf = [0; 256];
+    let mut buf = [0; 257];
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..len as usize])
 }

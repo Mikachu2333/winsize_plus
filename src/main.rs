@@ -177,7 +177,11 @@ pub fn wait_process(process: HANDLE, timeout: std::time::Duration) -> Result<(),
     // synchronous helper is pending instead of discarding them in DispatchMessage.
     for msg in deferred {
         unsafe {
-            PostThreadMessageW(GetCurrentThreadId(), msg.message, msg.wParam, msg.lParam);
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam as i32);
+            } else {
+                PostThreadMessageW(GetCurrentThreadId(), msg.message, msg.wParam, msg.lParam);
+            }
         }
     }
     result
@@ -275,46 +279,49 @@ fn run() -> Result<(), String> {
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let explicit_stdin = args.iter().any(|arg| arg.eq_ignore_ascii_case("--stdin"));
-    let redirected = unsafe {
-        use windows_sys::Win32::Storage::FileSystem::*;
-        let handle = windows_sys::Win32::System::Console::GetStdHandle(
-            windows_sys::Win32::System::Console::STD_INPUT_HANDLE,
-        );
-        match GetFileType(handle) {
-            FILE_TYPE_DISK => true,
-            // Terminals such as mintty and IDE run buttons hand every child an open,
-            // silent pipe. Without arguments that is a request to start the resident,
-            // not a pipeline: only a pipe that delivers input promptly counts. A slow
-            // producer can pass --stdin.
-            FILE_TYPE_PIPE => {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-                loop {
-                    let mut available = 0;
-                    if windows_sys::Win32::System::Pipes::PeekNamedPipe(
-                        handle,
-                        null_mut(),
-                        0,
-                        null_mut(),
-                        &mut available,
-                        null_mut(),
-                    ) == 0
-                    {
-                        // The writer already finished: an empty pipeline, not a launch.
-                        break GetLastError() == ERROR_BROKEN_PIPE;
+    let redirected = !explicit_stdin
+        && args.is_empty()
+        && unsafe {
+            use windows_sys::Win32::Storage::FileSystem::*;
+            let handle = windows_sys::Win32::System::Console::GetStdHandle(
+                windows_sys::Win32::System::Console::STD_INPUT_HANDLE,
+            );
+            match GetFileType(handle) {
+                FILE_TYPE_DISK => true,
+                // Terminals such as mintty and IDE run buttons hand every child an open,
+                // silent pipe. Without arguments that is a request to start the resident,
+                // not a pipeline: only a pipe that delivers input promptly counts. A slow
+                // producer can pass --stdin.
+                FILE_TYPE_PIPE => {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(300);
+                    loop {
+                        let mut available = 0;
+                        if windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                            handle,
+                            null_mut(),
+                            0,
+                            null_mut(),
+                            &mut available,
+                            null_mut(),
+                        ) == 0
+                        {
+                            // The writer already finished: an empty pipeline, not a launch.
+                            break GetLastError() == ERROR_BROKEN_PIPE;
+                        }
+                        if available > 0 {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    if available > 0 {
-                        break true;
-                    }
-                    if !args.is_empty() || std::time::Instant::now() >= deadline {
-                        break false;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+                _ => false,
             }
-            _ => false,
-        }
-    };
-    if explicit_stdin || (args.is_empty() && redirected) {
+        };
+    if explicit_stdin || redirected {
         #[cfg(not(debug_assertions))]
         attach_cli_console();
         let shared: Vec<_> = args
@@ -393,7 +400,7 @@ fn execute(args: &[String]) -> Result<(), String> {
         ["--shell-launch", exe, parameters] => {
             return launch::shell_helper(std::path::Path::new(exe), parameters);
         }
-        ["--version" | "-V"] => println!("{}", identity::VERSION_TEXT),
+        ["--version"] => println!("{}", identity::VERSION_TEXT),
         ["--help" | "-h"] => {
             println!(
                 "{}\n\nwinsizep --pid 123 --preset Center\nwinsizep --name notepad.exe --size 900,600\nwinsizep --stdin [shared options]\n--settings  --check  --version",

@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    ptr::{null, null_mut},
+    ptr::{NonNull, null, null_mut},
 };
 use windows_sys::{
     Win32::{
@@ -40,18 +40,19 @@ impl PaintBuffer {
                 return Err(err());
             }
             let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
-            ReleaseDC(hwnd, screen);
-            if dc.is_null() || bitmap.is_null() {
+            if dc.is_null() {
                 let error = err();
-                if !dc.is_null() {
-                    DeleteDC(dc);
-                }
-                if !bitmap.is_null() {
-                    DeleteObject(bitmap);
-                }
+                ReleaseDC(hwnd, screen);
                 return Err(error);
             }
+            let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
+            if bitmap.is_null() {
+                let error = err();
+                ReleaseDC(hwnd, screen);
+                DeleteDC(dc);
+                return Err(error);
+            }
+            ReleaseDC(hwnd, screen);
             let previous = SelectObject(dc, bitmap);
             if previous.is_null() || previous as isize == -1 {
                 let error = err();
@@ -205,8 +206,8 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 let mut area = RECT::default();
                 GetClientRect(hwnd, &mut area);
-                // SAFETY: Overlay owns the boxed content and removes the property before dropping
-                // it. Painting and replacement both run on the window's UI thread.
+                // SAFETY: Overlay stores this heap allocation via Box::into_raw (no Box noalias
+                // aliasing on re-entrant WM_PAINT) and removes TipContent before Box::from_raw.
                 let content = (GetPropW(hwnd, w!("TipContent")) as *const TipContent).as_ref();
                 let dc = content.map_or(target, |content| content.buffer.dc);
                 let buffer_state = content.map(|_| {
@@ -412,7 +413,7 @@ impl Drop for Panel {
 pub struct Overlay {
     tip: Panel,
     shadow: Panel,
-    content: Option<Box<TipContent>>,
+    content: Option<NonNull<TipContent>>,
     scroll_limit: i32,
     tip_text: String,
     tip_display: Option<Display>,
@@ -490,6 +491,11 @@ impl Overlay {
     #[cfg(test)]
     pub fn tip_text(&self) -> &str {
         &self.tip_text
+    }
+    #[cfg(test)]
+    fn tip_content(&self) -> &TipContent {
+        // SAFETY: self owns the live TipContent allocation until Drop/replacement.
+        unsafe { self.content.expect("tip content").as_ref() }
     }
     pub fn tip(&mut self, text: &str, cfg: &Config) -> Result<(), String> {
         let screen = desktop::screen(desktop::cursor()?, 0)?;
@@ -577,11 +583,13 @@ impl Overlay {
         } else {
             0
         };
-        let content = Box::new(TipContent {
+        let content_height = text.height;
+        let content = NonNull::new(Box::into_raw(Box::new(TipContent {
             layout: text,
             buffer: PaintBuffer::new(self.tip.0, width, height)?,
             scroll_font,
-        });
+        })))
+        .expect("Box::into_raw is non-null");
         unsafe {
             let style = GetWindowLongW(self.tip.0, GWL_EXSTYLE) as u32;
             SetWindowLongW(
@@ -593,11 +601,17 @@ impl Overlay {
                     style | WS_EX_TRANSPARENT
                 } as i32,
             );
-            check(SetPropW(
+            if let Err(error) = check(SetPropW(
                 self.tip.0,
                 w!("TipContent"),
-                (&*content as *const TipContent) as HANDLE,
-            ))?;
+                content.as_ptr() as HANDLE,
+            )) {
+                drop(Box::from_raw(content.as_ptr()));
+                return Err(error);
+            }
+            if let Some(previous) = self.content.replace(content) {
+                drop(Box::from_raw(previous.as_ptr()));
+            }
             for (property, value) in [
                 (w!("PaddingX"), horizontal as usize),
                 (w!("PaddingTop"), top as usize),
@@ -610,25 +624,20 @@ impl Overlay {
                     w!("BorderColor"),
                     crate::colors::tip_border(cfg.colors[index]) as usize,
                 ),
+                (w!("TextColor"), cfg.colors[index + 1] as usize),
             ] {
-                SetPropW(self.tip.0, property, value as HANDLE);
+                check(SetPropW(self.tip.0, property, value as HANDLE))?;
             }
-            SetPropW(
-                self.tip.0,
-                w!("TextColor"),
-                cfg.colors[index + 1] as usize as HANDLE,
-            );
             let info = SCROLLINFO {
                 cbSize: size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMax: content.layout.height.saturating_sub(1),
+                nMax: content_height.saturating_sub(1),
                 nPage: (height - top - bottom).max(1) as u32,
                 ..Default::default()
             };
             SetScrollInfo(self.tip.0, SB_VERT, &info, 1);
             ShowScrollBar(self.tip.0, SB_VERT, i32::from(scrollable));
         }
-        self.content = Some(content);
         self.tip.style(cfg.colors[index], 255);
         let rect = Rect {
             x: screen.work.x + (screen.work.width - width) / 2,
@@ -853,6 +862,9 @@ impl Drop for Overlay {
         }
         unsafe {
             RemovePropW(self.tip.0, w!("TipContent"));
+            if let Some(content) = self.content.take() {
+                drop(Box::from_raw(content.as_ptr()));
+            }
         }
     }
 }
@@ -983,7 +995,7 @@ mod tests {
                 themed.theme = theme.into();
                 overlay.tip(&themed.help_text(), &themed).unwrap();
                 UpdateWindow(overlay.tip.0);
-                let dc = overlay.content.as_ref().unwrap().buffer.dc;
+                let dc = overlay.tip_content().buffer.dc;
                 let mut client = RECT::default();
                 GetClientRect(overlay.tip.0, &mut client);
                 let snapshot = || {
@@ -1018,7 +1030,7 @@ mod tests {
                 UpdateWindow(overlay.tip.0);
                 let mut client = RECT::default();
                 GetClientRect(overlay.tip.0, &mut client);
-                let buffer = overlay.content.as_ref().unwrap().buffer.dc;
+                let buffer = overlay.tip_content().buffer.dc;
                 let background = GetWindowLongPtrW(overlay.tip.0, GWLP_USERDATA) as u32;
                 let border_color = GetPropW(overlay.tip.0, w!("BorderColor")) as usize as u32;
                 let border = GetPropW(overlay.tip.0, w!("BorderWidth")) as usize as i32;
@@ -1059,7 +1071,7 @@ mod tests {
                 assert_eq!(overlay.tip.1.get().unwrap().width, client.right);
                 assert_eq!(
                     GetPixel(
-                        overlay.content.as_ref().unwrap().buffer.dc,
+                        overlay.tip_content().buffer.dc,
                         client.right - 2,
                         client.bottom / 2
                     ),
@@ -1101,8 +1113,8 @@ mod tests {
             let mut client = RECT::default();
             GetClientRect(overlay.tip.0, &mut client);
             let padding = GetPropW(overlay.tip.0, w!("PaddingX")) as usize as i32;
-            assert!(overlay.content.as_ref().unwrap().layout.width <= client.right - padding * 2);
-            let buffer = overlay.content.as_ref().unwrap().buffer.dc;
+            assert!(overlay.tip_content().layout.width <= client.right - padding * 2);
+            let buffer = overlay.tip_content().buffer.dc;
             UpdateWindow(overlay.tip.0);
             for command in [SB_TOP, SB_LINEUP, SB_PAGEUP, SB_ENDSCROLL] {
                 SendMessageW(overlay.tip.0, WM_VSCROLL, command as usize, 0);
@@ -1152,7 +1164,7 @@ mod tests {
                 0,
             );
             assert_eq!(offset(overlay.tip.0), 120);
-            assert_eq!(overlay.content.as_ref().unwrap().buffer.dc, buffer);
+            assert_eq!(overlay.tip_content().buffer.dc, buffer);
             overlay.tip("Short tip", &cfg).unwrap();
             assert!(!overlay.tip_scrollable());
             assert_eq!(offset(overlay.tip.0), 0);
@@ -1312,7 +1324,7 @@ mod multi_monitor_regressions {
         let old_dpi =
             unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(overlay.tip.0) } as i32;
         let destination = &all.iter().find(|(_, d)| d.dpi != old_dpi).unwrap().1;
-        let before = overlay.content.as_ref().unwrap().layout.height;
+        let before = overlay.tip_content().layout.height;
         let rect = overlay.tip.1.get().unwrap();
         overlay.tip.show(Rect {
             x: destination.work.x + 100,
@@ -1322,7 +1334,7 @@ mod multi_monitor_regressions {
         crate::test_support::pump();
         // The resident's DISPLAY_CHANGED branch calls follow and preview.tick only.
         overlay.follow(point(destination), &cfg).unwrap();
-        let actual = overlay.content.as_ref().unwrap().layout.height;
+        let actual = overlay.tip_content().layout.height;
         let expected = TextLayout::new(
             "Monitor change audit",
             Fonts::opaque(

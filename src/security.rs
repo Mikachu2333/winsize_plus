@@ -24,8 +24,9 @@ fn integrity(process: HANDLE) -> Result<u32, String> {
         let mut size = 0;
         GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut size);
         if size < size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+            let error = err();
             CloseHandle(token);
-            return Err(err());
+            return Err(error);
         }
         let mut storage = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
         let ok = GetTokenInformation(
@@ -41,14 +42,22 @@ fn integrity(process: HANDLE) -> Result<u32, String> {
             return Err(error);
         }
         let label = &*(storage.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-        if IsValidSid(label.Label.Sid) == 0 {
+        if label.Label.Sid.is_null() || IsValidSid(label.Label.Sid) == 0 {
             return Err("Invalid integrity SID".into());
         }
-        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        let count_ptr = GetSidSubAuthorityCount(label.Label.Sid);
+        if count_ptr.is_null() {
+            return Err("Invalid integrity SID".into());
+        }
+        let count = *count_ptr;
         if count == 0 {
             return Err("Empty integrity SID".into());
         }
-        Ok(*GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)))
+        let authority = GetSidSubAuthority(label.Label.Sid, u32::from(count - 1));
+        if authority.is_null() {
+            return Err("Invalid integrity SID".into());
+        }
+        Ok(*authority)
     }
 }
 fn token_elevated(token: HANDLE) -> std::io::Result<bool> {
@@ -200,7 +209,7 @@ fn user_sid() -> Result<String, String> {
         }
         let mut length = 0;
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length);
-        if length == 0 {
+        if length < size_of::<TOKEN_USER>() as u32 {
             let error = err();
             CloseHandle(token);
             return Err(error);

@@ -22,23 +22,26 @@ impl Drop for Dpi {
 pub fn displays() -> Vec<(usize, desktop::Display)> {
     unsafe extern "system" fn visit(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
         unsafe {
-            (&mut *(data as *mut Vec<(usize, desktop::Display)>))
-                .push((m as usize, desktop::display(m).unwrap()));
+            (&mut *(data as *mut Vec<HMONITOR>)).push(m);
         }
         1
     }
-    let mut result = Vec::<(usize, desktop::Display)>::new();
+    let mut handles = Vec::<HMONITOR>::new();
     assert_ne!(
         unsafe {
             EnumDisplayMonitors(
                 null_mut(),
                 std::ptr::null(),
                 Some(visit),
-                (&mut result as *mut _) as isize,
+                (&mut handles as *mut _) as isize,
             )
         },
         0
     );
+    let mut result: Vec<_> = handles
+        .into_iter()
+        .map(|m| (m as usize, desktop::display(m).unwrap()))
+        .collect();
     result.sort_by_key(|(_, display)| display.dpi);
     // Exercise the single-monitor skip path without changing the contributor's desktop.
     if std::env::var_os("WINSIZEP_TEST_SINGLE_MONITOR").is_some() {
