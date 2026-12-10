@@ -98,7 +98,7 @@ font_size = 18
 "2/4" = "50sw|0sh|50sw|50sh"
 "3/4" = "0sw|50sh|50sw|50sh"
 "4/4" = "50sw|50sh|50sw|50sh"
-center = "20sw|20sh|60sw|60sh"
+center = "18sw|12sh|74sw|76sh"
 
 # Hold Alt for general.alt_hold_ms then press a key, or double-tap Alt then key.
 # Empty values disable bindings.
@@ -137,7 +137,7 @@ Reboot = "Restart"
 Pin = "Top"
 Exclude = "Ignore"
 Screen = "Monitor"
-G = "Guide"
+Corss = "Guide"
 
 # Windows 11 and Windows 10 system tray overflow menus.
 [[exclusions]]
@@ -147,6 +147,10 @@ class = "TopLevelWindowForOverflowXamlIsland"
 [[exclusions]]
 name = "explorer.exe"
 class = "NotifyIconOverflowWindow"
+
+[[exclusions]]
+name = "YuanShen.exe"
+class = "UnityWndClass"
 
 # All nonempty fields must match within a rule; any matching rule excludes a window.
 # Remove exclusions here to allow a window again.
