@@ -434,12 +434,6 @@ fn describe(section: &str, key: &str) -> (&'static str, &'static str, &'static s
             "RGB and opacity (A) range from 0 to 255; the preview is live.",
             "RGB 与不透明度 A 均为 0–255，实时预览。",
         ),
-        (_, "dark_color") => (
-            "Dark-mode line color (RGBA)",
-            "黑暗模式线条颜色（RGBA）",
-            "Used when Windows uses dark mode.",
-            "Windows 使用黑暗模式时生效。",
-        ),
         (_, "width") => (
             "Line width",
             "线宽",
@@ -606,7 +600,7 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
                     let context = match (*section, key) {
                         ("general", "language") => ChoiceContext::Language,
                         ("general", "preview_mode") => ChoiceContext::PreviewMode,
-                        ("shortcuts", "alt" | "gesture") => ChoiceContext::AltSide,
+                        ("shortcuts", "alt") => ChoiceContext::AltSide,
                         ("shortcuts" | "selection", _) => ChoiceContext::MouseButton,
                         ("keycast" | "topmost_marker", "position") => ChoiceContext::Position,
                         _ => ChoiceContext::Theme,
@@ -617,9 +611,8 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
             let (label, hint) = if mapping {
                 (if *section == "keys" { config::shortcut_name(key) } else { key.to_owned() }, match *section {
                 "presets" => "",
-                "keys" => cfg.tr("Press a key to record it: top-row 1 and Numpad1 have different virtual keys. Ctrl+V pastes a key name or VK:xx. System shortcuts are reserved; clear the action to disable.", "按下按键自动录入：主键盘 1 与 Numpad1 使用不同 VK。Ctrl+V 可粘贴按键名称或 VK:xx；系统快捷键保留，清空动作可禁用。"),
-                "commands" => cfg.tr("Command name and action. Names are case-insensitive and cannot shadow regions or redefine built-in actions/aliases.", "命令名称与动作；名称不区分大小写，不可与分区重名或改写内置动作及别名。"),
-                _ => cfg.tr("Cell number and region. General cells are 1–9.", "格子编号与区域名称，通用格子编号为 1–9。"),
+                "keys" => cfg.tr("Press a key to record it: top-row 1 and Numpad1 have different virtual keys. Ctrl+V pastes a key name or VK:xx. System shortcuts are reserved; clear the action to disable. In command input, commands take precedence over conflicting region shortcuts.", "按下按键自动录入：主键盘 1 与 Numpad1 使用不同 VK。Ctrl+V 可粘贴按键名称或 VK:xx；系统快捷键保留，清空动作可禁用。在命令输入中，若分区快捷键与命令名冲突，优先执行命令。"),
+                _ => cfg.tr("Command name and action. Names are case-insensitive, cannot shadow regions or redefine built-in actions/aliases, and take precedence over conflicting region shortcuts.", "命令名称与动作；名称不区分大小写，不可与分区重名或改写内置动作及别名；若与分区快捷键冲突，优先执行命令。"),
             }.to_owned())
             } else {
                 (cfg.tr(en, zh).into(), cfg.tr(hint_en, hint_zh).into())
@@ -670,9 +663,7 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
                 "keyboard-activation" => 1,
                 "mouse-actions" => 2,
                 "activation-feedback" => 3,
-                "keys" => 4,
-                "commands" => 5,
-                _ => 6,
+                _ => 4,
             }
         });
     }

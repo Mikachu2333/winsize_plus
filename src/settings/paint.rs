@@ -18,7 +18,9 @@ thread_local! { static FONTS: RefCell<HashMap<(i32, String), Font>> = RefCell::n
 fn text(hwnd: HWND) -> Vec<u16> {
     unsafe {
         let mut text = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
-        GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+        let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+        text.truncate(len);
+        text.push(0);
         text
     }
 }
@@ -131,48 +133,54 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                 let length = SendMessageW(draw.hwndItem, get_length, draw.itemID as usize, 0);
                 if length >= 0 {
                     let mut label = vec![0u16; length as usize + 1];
-                    SendMessageW(
+                    let actual = SendMessageW(
                         draw.hwndItem,
                         get_text,
                         draw.itemID as usize,
                         label.as_mut_ptr() as isize,
                     );
-                    if !GetPropW(draw.hwndItem, w!("FontPicker")).is_null() {
-                        let family = if draw.CtlType == ODT_COMBOBOX
-                            && SendMessageW(draw.hwndItem, CB_GETITEMDATA, draw.itemID as usize, 0)
-                                == 0
-                        {
-                            "SystemFont".into()
-                        } else {
-                            String::from_utf16_lossy(&label[..length as usize])
-                        };
-                        FONTS.with_borrow_mut(|fonts| {
-                            const LIMIT: usize = 64;
-                            let placeholder = family == "No matches" || family == "无匹配结果";
-                            if !placeholder && !fonts.contains_key(&(dpi, family.clone())) {
-                                if fonts.len() >= LIMIT {
-                                    fonts.clear();
+                    if actual >= 0 {
+                        let actual = (actual as usize).min(length as usize);
+                        if !GetPropW(draw.hwndItem, w!("FontPicker")).is_null() {
+                            let family = if draw.CtlType == ODT_COMBOBOX
+                                && SendMessageW(
+                                    draw.hwndItem,
+                                    CB_GETITEMDATA,
+                                    draw.itemID as usize,
+                                    0,
+                                ) == 0
+                            {
+                                "SystemFont".into()
+                            } else {
+                                String::from_utf16_lossy(&label[..actual])
+                            };
+                            FONTS.with_borrow_mut(|fonts| {
+                                const LIMIT: usize = 64;
+                                let placeholder =
+                                    family == "No matches" || family == "无匹配结果";
+                                if !placeholder && !fonts.contains_key(&(dpi, family.clone())) {
+                                    if fonts.len() >= LIMIT {
+                                        fonts.clear();
+                                    }
+                                    if let Ok(font) = label_font(&family, &label[..actual], dpi) {
+                                        fonts.insert((dpi, family.clone()), font);
+                                    }
                                 }
-                                if let Ok(font) =
-                                    label_font(&family, &label[..length as usize], dpi)
-                                {
-                                    fonts.insert((dpi, family.clone()), font);
+                                if let Some(font) = fonts.get(&(dpi, family)) {
+                                    SelectObject(dc, font.0);
                                 }
-                            }
-                            if let Some(font) = fonts.get(&(dpi, family)) {
-                                SelectObject(dc, font.0);
-                            }
-                        });
+                            });
+                        }
+                        rect.left += scale(6);
+                        rect.right -= scale(4);
+                        DrawTextW(
+                            dc,
+                            label.as_ptr(),
+                            actual as i32,
+                            &mut rect,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
                     }
-                    rect.left += scale(6);
-                    rect.right -= scale(4);
-                    DrawTextW(
-                        dc,
-                        label.as_ptr(),
-                        length as i32,
-                        &mut rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
                 }
             }
         } else if (100..100 + crate::settings::schema::TABS.len() as u32).contains(&draw.CtlID) {
@@ -201,15 +209,14 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
             );
             SetTextColor(
                 dc,
-                GetSysColor(if selected {
-                    COLOR_HIGHLIGHTTEXT
+                if selected {
+                    GetSysColor(COLOR_HIGHLIGHTTEXT)
+                } else if crate::settings::theme::contrast() {
+                    GetSysColor(COLOR_BTNTEXT)
                 } else {
-                    COLOR_BTNTEXT
-                }),
+                    crate::settings::theme::text()
+                },
             );
-            if !selected {
-                SetTextColor(dc, crate::settings::theme::text());
-            }
             let label = text(draw.hwndItem);
             rect.left += scale(16);
             rect.right -= scale(16);

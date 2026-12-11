@@ -133,11 +133,12 @@ H = "Help"
 
 [commands]
 # Names cannot shadow regions, built-in actions, or aliases. Identical built-in mappings are allowed.
+# In command input, commands take precedence over conflicting region shortcuts.
 Reboot = "Restart"
 Pin = "Top"
 Exclude = "Ignore"
 Screen = "Monitor"
-Corss = "Guide"
+Cross = "Cross"
 
 # Windows 11 and Windows 10 system tray overflow menus.
 [[exclusions]]

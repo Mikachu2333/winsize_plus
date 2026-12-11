@@ -401,7 +401,7 @@ fn execute(args: &[String]) -> Result<(), String> {
             return launch::shell_helper(std::path::Path::new(exe), parameters);
         }
         ["--version"] => println!("{}", identity::VERSION_TEXT),
-        ["--help" | "-h"] => {
+        ["--help"] => {
             println!(
                 "{}\n\nwinsizep --pid 123 --preset Center\nwinsizep --name notepad.exe --size 900,600\nwinsizep --stdin [shared options]\n--settings  --check  --version",
                 config::load(&path, None)?.console_help_text()

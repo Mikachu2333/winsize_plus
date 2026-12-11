@@ -297,6 +297,29 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 EndPaint(hwnd, &paint);
                 0
             }
+            WM_NCDESTROY => {
+                for property in [
+                    w!("TipContent"),
+                    w!("CommandShadow"),
+                    w!("PaddingX"),
+                    w!("PaddingTop"),
+                    w!("PaddingBottom"),
+                    w!("BorderWidth"),
+                    w!("CornerDiameter"),
+                    w!("TextOffset"),
+                    w!("ScrollLimit"),
+                    w!("BorderColor"),
+                    w!("TextColor"),
+                    w!("ColorKey"),
+                    w!("Axis"),
+                    w!("GapStart"),
+                    w!("GapEnd"),
+                    w!("PixelAlpha"),
+                ] {
+                    RemovePropW(hwnd, property);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -705,7 +728,8 @@ impl Overlay {
         }
         let resolved_dark =
             cfg.theme == "dark" || (cfg.theme == "system" && dark());
-        if self.tip_epoch == desktop::display_epoch()
+        let epoch = desktop::display_epoch();
+        if self.tip_epoch == epoch
             && self.tip_dark == resolved_dark
             && self.tip_display.as_ref().is_some_and(|d| {
                 d.dpi
@@ -716,12 +740,14 @@ impl Overlay {
         }
         let screen =
             desktop::display(unsafe { MonitorFromWindow(self.tip.0, MONITOR_DEFAULTTONEAREST) })?;
-        if self.tip_dark == resolved_dark
+        // A bumped display_epoch signals a display, theme, high-contrast or system-font
+        // broadcast; always rebuild when it changed instead of skipping on identical rect/DPI.
+        if self.tip_epoch == epoch
+            && self.tip_dark == resolved_dark
             && self.tip_display.as_ref().is_some_and(|old| {
                 old.dpi == screen.dpi && old.work == screen.work && old.number == screen.number
             })
         {
-            self.tip_epoch = desktop::display_epoch();
             return Ok(());
         }
         let offset = unsafe { GetPropW(self.tip.0, w!("TextOffset")) } as usize as i32;

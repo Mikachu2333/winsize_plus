@@ -115,6 +115,8 @@ impl HoverTip {
                 1,
                 (&info as *const TTTOOLINFOW) as isize,
             );
+            // Re-clamp now that Windows has laid out the tooltip's real width and height.
+            self.place(point);
         }
         self.shown = true;
     }
@@ -128,6 +130,15 @@ impl HoverTip {
             let dy = Self::px(self.owner, 24);
             let mut x = point.x.saturating_add(dx);
             let mut y = point.y.saturating_add(dy);
+            let mut tip_rect = RECT::default();
+            let (tip_w, tip_h) = if GetWindowRect(self.hwnd, &mut tip_rect) != 0
+                && tip_rect.right > tip_rect.left
+                && tip_rect.bottom > tip_rect.top
+            {
+                (tip_rect.right - tip_rect.left, tip_rect.bottom - tip_rect.top)
+            } else {
+                (Self::px(self.owner, 24), Self::px(self.owner, 24))
+            };
             let mut monitor = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -137,17 +148,24 @@ impl HoverTip {
                 &mut monitor,
             ) != 0
             {
-                let margin = Self::px(self.owner, 24);
-                if y > monitor.rcWork.bottom.saturating_sub(margin) {
-                    y = point.y.saturating_sub(dy);
+                if y.saturating_add(tip_h) > monitor.rcWork.bottom {
+                    y = point.y.saturating_sub(tip_h).saturating_sub(Self::px(self.owner, 8));
                 }
                 x = x.clamp(
                     monitor.rcWork.left,
-                    monitor.rcWork.right.saturating_sub(margin).max(monitor.rcWork.left),
+                    monitor
+                        .rcWork
+                        .right
+                        .saturating_sub(tip_w)
+                        .max(monitor.rcWork.left),
                 );
                 y = y.clamp(
                     monitor.rcWork.top,
-                    monitor.rcWork.bottom.saturating_sub(margin).max(monitor.rcWork.top),
+                    monitor
+                        .rcWork
+                        .bottom
+                        .saturating_sub(tip_h)
+                        .max(monitor.rcWork.top),
                 );
             }
             let position = (x as i16 as u16 as u32) | ((y as i16 as u16 as u32) << 16);

@@ -426,9 +426,39 @@ fn eligible(hwnd: HWND) -> bool {
     eligible_class(hwnd).is_some()
 }
 pub fn allowed(hwnd: HWND, exclusions: &[Identity]) -> bool {
-    eligible(hwnd)
-        && crate::security::can_control_window(hwnd)
-        && (exclusions.is_empty() || !excluded_or_unknown(&identity(hwnd), exclusions))
+    let Some(window_class) = eligible_class(hwnd) else {
+        return false;
+    };
+    if !crate::security::can_control_window(hwnd) {
+        return false;
+    }
+    if exclusions.is_empty() {
+        return true;
+    }
+    // Check cheap class filters first so WH_KEYBOARD_LL avoids OpenProcess/QueryFullProcessImageNameW
+    // and GetWindowTextW whenever no exclusion rule can match the foreground window's class.
+    let mut cached_name: Option<String> = None;
+    let mut cached_title: Option<String> = None;
+    for rule in exclusions {
+        if !rule.class.is_empty() && rule.class != window_class {
+            continue;
+        }
+        if !rule.title.is_empty() {
+            let window_title = cached_title.get_or_insert_with(|| title(hwnd));
+            if *window_title != rule.title {
+                continue;
+            }
+        }
+        if !rule.name.is_empty() {
+            let window_name = cached_name.get_or_insert_with(|| name(hwnd));
+            if window_name.is_empty() || rule.name.eq_ignore_ascii_case(window_name) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    true
 }
 fn excluded_or_unknown(id: &Identity, exclusions: &[Identity]) -> bool {
     exclusions

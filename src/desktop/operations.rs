@@ -50,6 +50,7 @@ struct State {
     busy: bool,
     running: bool,
     error: Option<String>,
+    notice: Option<String>,
 }
 struct Shared {
     state: Mutex<State>,
@@ -98,6 +99,7 @@ impl Operations {
         });
         state.busy = true;
         state.error = None;
+        state.notice = None;
         self.shared.wake.notify_one();
         id
     }
@@ -137,6 +139,9 @@ impl Operations {
     }
     pub fn poll(&self) -> Result<(), String> {
         lock(&self.shared.state).error.take().map_or(Ok(()), Err)
+    }
+    pub fn take_notice(&self) -> Option<String> {
+        lock(&self.shared.state).notice.take()
     }
 }
 impl Drop for Operations {
@@ -237,6 +242,7 @@ fn run(shared: Arc<Shared>) {
                 continue;
             }
             CANCELLATION.with_borrow_mut(|c| *c = Some((shared.clone(), id)));
+            let mut notice = None;
             let result = match job {
                 Work::Apply {
                     hwnd,
@@ -244,16 +250,32 @@ fn run(shared: Arc<Shared>) {
                     cfg,
                     path,
                     point,
-                } => desktop::apply(
-                    hwnd as HWND,
-                    &request,
-                    &cfg,
-                    &path,
-                    POINT {
-                        x: point.0,
-                        y: point.1,
-                    },
-                ),
+                } => {
+                    let applied = desktop::apply(
+                        hwnd as HWND,
+                        &request,
+                        &cfg,
+                        &path,
+                        POINT {
+                            x: point.0,
+                            y: point.1,
+                        },
+                    );
+                    if applied.is_ok()
+                        && request.top.is_some()
+                        && let Ok(top) = desktop::topmost(hwnd as HWND)
+                    {
+                        notice = Some(
+                            if top {
+                                cfg.tr("Always on top enabled", "已置顶")
+                            } else {
+                                cfg.tr("Always on top disabled", "已取消置顶")
+                            }
+                            .to_owned(),
+                        );
+                    }
+                    applied
+                }
                 Work::Drag {
                     hwnd,
                     origin,
@@ -277,6 +299,8 @@ fn run(shared: Arc<Shared>) {
                     state.error = Some(error);
                     drag = None;
                     state.motion = None;
+                } else if let Some(text) = notice {
+                    state.notice = Some(text);
                 }
                 state.busy = drag.is_some() || state.job.is_some();
             }

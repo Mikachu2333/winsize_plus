@@ -26,7 +26,6 @@ pub const CLICK: u32 = WM_APP + 4;
 pub const MOVE: u32 = WM_APP + 5;
 pub const CANCEL: u32 = WM_APP + 6;
 pub const ALT_HOLD: u32 = WM_APP + 7;
-pub const ALT_RELEASE: u32 = WM_APP + 8;
 pub const DRAG_START: u32 = WM_APP + 9;
 pub const DRAG_END: u32 = WM_APP + 10;
 pub const POINTER_DOWN: u32 = WM_APP + 11;
@@ -700,9 +699,6 @@ impl Input {
                 self.mask_alt_menu = false;
             }
             if self.pressed & (self.gesture_mask | self.alt_mask) == 0 {
-                if self.hold_active {
-                    post(ALT_RELEASE, 0, 0);
-                }
                 self.cancel_hold();
             }
             let consumed = self.second;
@@ -1025,7 +1021,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                                     return true;
                                 }
                             }
-                            if input.preview_tracking && input.mode == Mode::Wait {
+                            if input.drag.as_ref().is_some_and(|drag| !drag.canceled)
+                                || (input.preview_tracking && input.mode == Mode::Wait)
+                            {
                                 input.mode = Mode::Idle;
                                 input.cancel_hold();
                                 if let Some(drag) = &mut input.drag {
@@ -1422,18 +1420,29 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
+static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub struct Hooks {
     worker: Option<JoinHandle<()>>,
     // Raw handles also prevent moving this UI-thread guard to another thread.
     wake: Arc<WakeEvent>,
     window: HWND,
     stopped: Arc<AtomicBool>,
+    // Serialize unit tests that install global WH_KEYBOARD_LL hooks so they cannot
+    // contend with each other and time out waiting on the hook worker.
+    #[cfg(test)]
+    _test_lock: std::sync::MutexGuard<'static, ()>,
 }
 impl Hooks {
     pub fn escape_only() -> Result<Self, String> {
         if DRIVER.with_borrow(Option::is_some) {
             return Err("Input hooks already running on this UI thread".into());
         }
+        #[cfg(test)]
+        let _test_lock = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A message-only window gives notifications a destination native modal
         // loops can dispatch, without executing application code reentrantly.
         let window = unsafe {
@@ -1636,6 +1645,8 @@ impl Hooks {
             wake,
             window,
             stopped,
+            #[cfg(test)]
+            _test_lock,
         };
         started
             .recv_timeout(Duration::from_secs(2))
@@ -2517,7 +2528,6 @@ pub(super) mod tests {
         input.mode = Mode::Wait;
         input.tap = None;
         assert!(input.keyboard(LEFT, false, 5000));
-        assert_eq!(next_event().unwrap().message, ALT_RELEASE);
         assert!(input.keyboard(0x51, true, 5001));
         assert_eq!(next_event().unwrap().message, ACTION);
     }
@@ -2691,7 +2701,6 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(next_event().unwrap().message, ALT_HOLD);
         assert_eq!(next_event().unwrap().message, POINTER_DOWN);
-        assert_eq!(next_event().unwrap().message, ALT_RELEASE);
         assert!(next_event().is_none());
     }
     #[test]
@@ -2970,7 +2979,7 @@ pub(super) mod tests {
                 crate::mouse_cast::RELEASE as isize,
                 Some(POINT { x: 30, y: 40 }),
             );
-            post(ALT_RELEASE, 0, 0);
+            post(CANCEL, 0, 0);
         })
         .unwrap();
         let event = next_annotation_event().unwrap();
@@ -2981,7 +2990,7 @@ pub(super) mod tests {
         assert_eq!(cast_point().x, 30);
         assert!(next_annotation_event().is_none());
         assert_eq!(next_event().unwrap().message, ACTION);
-        assert_eq!(next_event().unwrap().message, ALT_RELEASE);
+        assert_eq!(next_event().unwrap().message, CANCEL);
     }
     #[test]
     fn moved_position_does_not_wait_for_stalled_hook_worker() {

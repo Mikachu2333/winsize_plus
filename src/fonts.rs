@@ -415,10 +415,33 @@ impl TextLayout {
                         }
                         continue;
                     }
+                    if current.width + run.width <= max_width {
+                        current.width += run.width;
+                        if let Some(prev) = current
+                            .runs
+                            .last_mut()
+                            .filter(|prev| prev.font == run.font && !prev.is_tab())
+                        {
+                            prev.text.extend_from_slice(&run.text);
+                            SelectObject(dc, layout.fonts.0[run.font].0);
+                            let mut size = SIZE::default();
+                            GetTextExtentPoint32W(
+                                dc,
+                                prev.text.as_ptr(),
+                                prev.text.len() as i32,
+                                &mut size,
+                            );
+                            current.width += size.cx - prev.width - run.width;
+                            prev.width = size.cx;
+                        } else {
+                            current.runs.push(run);
+                        }
+                        continue;
+                    }
                     SelectObject(dc, layout.fonts.0[run.font].0);
-                    for ch in String::from_utf16_lossy(&run.text).chars() {
-                        let mut units = [0; 2];
-                        let units = ch.encode_utf16(&mut units);
+                    let decoded = String::from_utf16_lossy(&run.text);
+                    for cluster in wrap_clusters(&decoded) {
+                        let units: Vec<u16> = cluster.encode_utf16().collect();
                         let mut size = SIZE::default();
                         GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
                         if current.width > 0 && current.width + size.cx > max_width {
@@ -433,16 +456,24 @@ impl TextLayout {
                             .last_mut()
                             .filter(|prev| prev.font == run.font && !prev.is_tab())
                         {
-                            prev.text.extend_from_slice(units);
-                            prev.width += size.cx;
+                            prev.text.extend_from_slice(&units);
+                            let mut full = SIZE::default();
+                            GetTextExtentPoint32W(
+                                dc,
+                                prev.text.as_ptr(),
+                                prev.text.len() as i32,
+                                &mut full,
+                            );
+                            current.width += full.cx - prev.width;
+                            prev.width = full.cx;
                         } else {
                             current.runs.push(Run {
                                 font: run.font,
-                                text: units.to_vec(),
+                                text: units,
                                 width: size.cx,
                             });
+                            current.width += size.cx;
                         }
-                        current.width += size.cx;
                     }
                 }
                 wrapped.push(current);
@@ -515,6 +546,46 @@ impl TextLayout {
     }
 }
 
+fn is_extending_char(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+            | 0x200D
+    )
+}
+
+fn wrap_clusters(text: &str) -> Vec<&str> {
+    let mut clusters = Vec::new();
+    let mut start = None;
+    let mut prev_zwj = false;
+    for (idx, ch) in text.char_indices() {
+        if start.is_none() {
+            start = Some(idx);
+            prev_zwj = ch == '\u{200D}';
+            continue;
+        }
+        if prev_zwj || is_extending_char(ch) {
+            prev_zwj = ch == '\u{200D}';
+            continue;
+        }
+        clusters.push(&text[start.unwrap()..idx]);
+        start = Some(idx);
+        prev_zwj = false;
+    }
+    if let Some(start) = start {
+        clusters.push(&text[start..]);
+    }
+    clusters
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +655,14 @@ mod tests {
             .flat_map(|run| run.text.iter().copied())
             .collect();
         assert_eq!(String::from_utf16_lossy(&displayed), text.replace('\t', ""));
+    }
+    #[test]
+    fn wrap_clusters_keep_combining_marks_and_zwj_sequences_intact() {
+        assert_eq!(wrap_clusters("e\u{0301}a"), vec!["e\u{0301}", "a"]);
+        assert_eq!(
+            wrap_clusters("👨\u{200D}👩\u{200D}👧x"),
+            vec!["👨\u{200D}👩\u{200D}👧", "x"]
+        );
     }
     #[test]
     fn scrolling_draws_only_the_viewport_and_adjacent_glyph_overhang() {

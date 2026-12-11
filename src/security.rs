@@ -174,7 +174,15 @@ pub fn raise_was_declined() -> bool {
 }
 
 pub fn can_control_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    thread_local! {static CURRENT:std::cell::Cell<Option<u32>>=const {std::cell::Cell::new(None)};}
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
+    thread_local! {
+        static CURRENT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        static PID_CACHE: std::cell::RefCell<HashMap<u32, (bool, Instant)>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
     let current = CURRENT.with(|cached| {
         let level = cached
             .get()
@@ -185,17 +193,42 @@ pub fn can_control_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     let Some(current) = current else {
         return false;
     };
+    let mut pid = 0;
     unsafe {
-        let mut pid = 0;
         windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return false;
+    }
+    let now = Instant::now();
+    if let Some(allowed) = PID_CACHE.with_borrow(|cache| {
+        cache
+            .get(&pid)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(2))
+            .map(|(allowed, _)| *allowed)
+    }) {
+        return allowed;
+    }
+    let allowed = unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return false;
+            false
+        } else {
+            let target = integrity(process);
+            CloseHandle(process);
+            target.is_ok_and(|target| target <= current)
         }
-        let target = integrity(process);
-        CloseHandle(process);
-        target.is_ok_and(|target| target <= current)
-    }
+    };
+    PID_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= 64 {
+            cache.retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(2));
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+        }
+        cache.insert(pid, (allowed, now));
+    });
+    allowed
 }
 
 fn user_sid() -> Result<String, String> {
@@ -229,6 +262,9 @@ fn user_sid() -> Result<String, String> {
             return Err(error);
         }
         let user = &*(storage.as_ptr() as *const TOKEN_USER);
+        if user.User.Sid.is_null() || IsValidSid(user.User.Sid) == 0 {
+            return Err("Invalid user SID".into());
+        }
         let mut text = null_mut();
         if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
             return Err(err());
@@ -257,6 +293,46 @@ pub fn config_mutex() -> Result<HANDLE, String> {
             SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
         )
     })
+}
+
+/// Create a named single-instance mutex protected with the current user's DACL and
+/// medium mandatory label, returning `(handle, last_error)` captured before cleanup.
+pub fn instance_mutex(name: &[u16]) -> Result<(HANDLE, u32), (u32, String)> {
+    let sid = user_sid().map_err(|error| (0, error))?;
+    let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"));
+    unsafe {
+        let mut descriptor = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err((GetLastError(), err()));
+        }
+        let _descriptor = LocalMemory(descriptor);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let handle = CreateMutexExW(
+            &attributes,
+            name.as_ptr(),
+            0,
+            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+        );
+        let status = GetLastError();
+        if handle.is_null() {
+            Err((
+                status,
+                std::io::Error::from_raw_os_error(status as i32).to_string(),
+            ))
+        } else {
+            Ok((handle, status))
+        }
+    }
 }
 
 pub fn handoff_event(name: &str) -> Result<usize, String> {

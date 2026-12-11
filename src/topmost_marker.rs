@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -37,6 +37,26 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     static HAS_BADGES: Cell<bool> = const { Cell::new(false) };
     static INCOMING: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    // Targets whose MANAGED prop could not be removed due to UIPI (externally un-pinned elevated windows).
+    static UNREMOVABLE: RefCell<HashSet<HWND>> = RefCell::new(HashSet::new());
+}
+
+fn clear_managed_prop(target: HWND) {
+    unsafe {
+        RemovePropW(target, MANAGED);
+        if !GetPropW(target, MANAGED).is_null() {
+            UNREMOVABLE.with_borrow_mut(|ignored| {
+                if ignored.len() >= 128 {
+                    ignored.clear();
+                }
+                ignored.insert(target);
+            });
+        } else {
+            UNREMOVABLE.with_borrow_mut(|ignored| {
+                ignored.remove(&target);
+            });
+        }
+    }
 }
 
 fn letter(cfg: &Config) -> u16 {
@@ -122,7 +142,13 @@ unsafe extern "system" fn event(
     ) {
         return;
     }
-    let marked = !unsafe { GetPropW(target, MANAGED) }.is_null();
+    if event == EVENT_OBJECT_DESTROY {
+        UNREMOVABLE.with_borrow_mut(|ignored| {
+            ignored.remove(&target);
+        });
+    }
+    let marked = !unsafe { GetPropW(target, MANAGED) }.is_null()
+        && !UNREMOVABLE.with_borrow(|ignored| ignored.contains(&target));
     if marked {
         incoming(target);
     }
@@ -143,6 +169,9 @@ unsafe extern "system" fn event(
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
         TRACK => {
+            UNREMOVABLE.with_borrow_mut(|ignored| {
+                ignored.remove(&(wp as HWND));
+            });
             incoming(wp as HWND);
             DIRTY.set(true);
             0
@@ -265,7 +294,7 @@ impl Badge {
                 return Ok(false);
             }
             if !desktop::topmost(target)? {
-                RemovePropW(target, MANAGED);
+                clear_managed_prop(target);
                 return Ok(false);
             }
             if self.letter != letter {
@@ -386,6 +415,7 @@ impl Drop for Markers {
             DIRTY.set(false);
             HAS_BADGES.set(false);
             INCOMING.with_borrow_mut(Vec::clear);
+            UNREMOVABLE.with_borrow_mut(HashSet::clear);
         }
     }
 }
@@ -546,9 +576,7 @@ impl Markers {
                 && unsafe { IsWindow(target) != 0 && !GetPropW(target, MANAGED).is_null() }
             {
                 match desktop::topmost(target) {
-                    Ok(false) => unsafe {
-                        RemovePropW(target, MANAGED);
-                    },
+                    Ok(false) => clear_managed_prop(target),
                     Ok(true) => {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             self.badges.entry(target)

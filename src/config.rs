@@ -1831,8 +1831,10 @@ fn save_settings_inner(path: &Path, original: &str, doc: &DocumentMut) -> Result
     let _lock = lock()?;
     let bytes =
         fs::read(path).map_err(|err| crate::config_access::error(path, &err.to_string()))?;
-    let (base, _) = document(original)?;
+    let (mut base, _) = document(original)?;
     let (mut disk, _) = document(&decode(&bytes)?)?;
+    normalize_inline_tables(&mut base);
+    normalize_inline_tables(&mut disk);
     merge_edits(base.as_table(), doc.as_table(), disk.as_table_mut());
     migrate(&mut disk)?;
     recover(&mut disk)?;
@@ -2060,7 +2062,7 @@ mod tests {
         }
         assert_eq!(cfg.keys.get(&0x47).map(String::as_str), Some("center"));
         let center = cfg.preset("G").unwrap().resolve(area, area, area).unwrap();
-        assert_eq!((center.width, center.height), (1153, 649));
+        assert_eq!((center.width, center.height), (1421, 821));
         assert!((center.x * 2 + center.width - (area.x * 2 + area.width)).abs() <= 1);
         assert!((center.y * 2 + center.height - (area.y * 2 + area.height)).abs() <= 1);
     }
@@ -2615,7 +2617,7 @@ My = "Center"
             ("Pin", "Quit"),
             ("1/9", "Help"),
             ("reboot", "Restart"),
-            (" G ", "Help"),
+            (" Cross ", "Help"),
         ] {
             let mut doc = help().parse::<DocumentMut>().unwrap();
             doc["commands"][key] = value(target);

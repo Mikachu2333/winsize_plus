@@ -20,7 +20,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -82,13 +82,13 @@ const SAVE_STATUS_TIMER: usize = 2;
 const ERROR_STATUS_DURATION: Duration = Duration::from_secs(10);
 thread_local! { static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) }; }
 thread_local! { static UPDATING: Cell<bool> = const { Cell::new(false) }; }
-#[derive(Clone, Copy)]
 struct ColorRequest {
     owner: HWND,
     rgb: u32,
-    index: usize,
+    section: String,
+    key: String,
 }
-thread_local! { static COLOR_REQUEST: Cell<Option<ColorRequest>> = const { Cell::new(None) }; }
+thread_local! { static COLOR_REQUEST: RefCell<Option<ColorRequest>> = const { RefCell::new(None) }; }
 thread_local! {
     static DISPLAY_UPDATE: Cell<bool> = const { Cell::new(false) };
     static DPI_RECT: Cell<Option<RECT>> = const { Cell::new(None) };
@@ -263,6 +263,8 @@ struct Editor {
     search: Search,
     cast: crate::cast::Visuals,
     cast_next: Option<Instant>,
+    // Drop owned tooltip before destroying its owner window.
+    tooltip: HoverTip,
     window: Window,
     panes: [HWND; 2],
     tabs: Vec<HWND>,
@@ -290,12 +292,11 @@ struct Editor {
     live: bool,
     selected: Option<String>,
     pending: Option<Instant>,
-    dirty: HashSet<usize>,
+    dirty: BTreeSet<usize>,
     disk_check: Instant,
     overlay: Overlay,
     preview: Preview,
     clock: FrameClock,
-    tooltip: HoverTip,
     active_combo: Option<HWND>,
 }
 #[derive(Default)]
@@ -317,6 +318,9 @@ struct Search {
 fn text_width(text: &str, font: &Font) -> i32 {
     unsafe {
         let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return 0;
+        }
         let old = SelectObject(dc, font.0);
         let text = wide(text);
         let mut size = SIZE::default();
@@ -456,6 +460,9 @@ fn measured(text: &str, font: &Font, width: i32) -> i32 {
     }
     unsafe {
         let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return font.height();
+        }
         let old = SelectObject(dc, font.0);
         let mut rect = RECT {
             right: width.max(1),
@@ -521,7 +528,10 @@ impl Editor {
             return Ok(());
         }
         let _redraw = RedrawGuard::new(self.panes[1]);
-        let old_key = (self.tab, if self.tab == 5 { self.axis } else { 0 });
+        let old_tab = self.tab;
+        let old_axis = self.axis;
+        let old_scroll = self.scroll[1];
+        let old_key = (old_tab, if old_tab == 5 { old_axis } else { 0 });
         let rows = std::mem::take(&mut self.rows);
         for row in &rows {
             for hwnd in row.controls {
@@ -533,7 +543,7 @@ impl Editor {
                 }
             }
         }
-        self.pages.insert(old_key, (rows, self.scroll[1]));
+        self.pages.insert(old_key, (rows, old_scroll));
         self.tab = tab;
         self.axis = axis;
         self.selected = None;
@@ -579,7 +589,44 @@ impl Editor {
             let cache = std::mem::take(&mut self.pages);
             let result = self.rebuild();
             self.pages = cache;
-            result?;
+            if let Err(error) = result {
+                // Restore the previous page so failed page creation never leaves an empty UI.
+                self.rows.clear();
+                self.tab = old_tab;
+                self.axis = old_axis;
+                if let Some((rows, scroll)) = self.pages.remove(&old_key) {
+                    self.rows = rows;
+                    self.scroll[1] = scroll;
+                    for row in &self.rows {
+                        for hwnd in row.controls {
+                            if !hwnd.is_null() {
+                                unsafe {
+                                    SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
+                                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                }
+                            }
+                        }
+                    }
+                    for (index, hwnd) in self.tabs.iter().enumerate() {
+                        unsafe {
+                            SetPropW(
+                                *hwnd,
+                                w!("SelectedTab"),
+                                usize::from(index == old_tab) as HANDLE,
+                            );
+                            InvalidateRect(*hwnd, null(), 0);
+                        }
+                    }
+                    for hwnd in &self.axis_controls {
+                        unsafe {
+                            ShowWindow(*hwnd, if old_tab == 5 { SW_SHOW } else { SW_HIDE });
+                        }
+                    }
+                    self.update_axis_controls();
+                    let _ = self.layout();
+                }
+                return Err(error);
+            }
         }
         #[cfg(test)]
         unsafe {
@@ -868,6 +915,7 @@ impl Editor {
             unsafe {
                 SetTimer(self.window.0, 1, 100, None);
             }
+            input::set_guides(false)?;
             input::annotation_preview(false)?;
             input::track_preview(false)?;
         }
@@ -1155,6 +1203,8 @@ impl Editor {
             .is_some_and(|deadline| now >= deadline)
         {
             self.status_until.set(None);
+            self.save_error.set(false);
+            self.last_error.borrow_mut().take();
             set_text(self.status, "");
             self.layout_status();
         }
@@ -1293,13 +1343,24 @@ impl Editor {
                     ..Default::default()
                 };
                 if GetComboBoxInfo(hwnd, &mut info) != 0 {
-                    desktop::check(SetPropW(info.hwndList, w!("OwnerCombo"), hwnd))?;
-                    desktop::check(SetWindowSubclass(
-                        info.hwndList,
-                        Some(control_proc),
-                        1,
-                        self.window.0 as usize,
-                    ))?;
+                    if !info.hwndList.is_null() {
+                        desktop::check(SetPropW(info.hwndList, w!("OwnerCombo"), hwnd))?;
+                        desktop::check(SetWindowSubclass(
+                            info.hwndList,
+                            Some(control_proc),
+                            1,
+                            self.window.0 as usize,
+                        ))?;
+                    }
+                    if !info.hwndItem.is_null() {
+                        desktop::check(SetPropW(info.hwndItem, w!("ComboEdit"), hwnd))?;
+                        desktop::check(SetWindowSubclass(
+                            info.hwndItem,
+                            Some(control_proc),
+                            1,
+                            self.window.0 as usize,
+                        ))?;
+                    }
                 }
                 send(hwnd, CB_SETMINVISIBLE, 8, 0);
             }
@@ -1519,7 +1580,7 @@ impl Editor {
                         0,
                         "COMBOBOX",
                         "",
-                        CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32 | WS_VSCROLL | WS_TABSTOP,
+                        WS_VSCROLL | WS_TABSTOP,
                     )?;
                     populate(
                         row.c(0),
@@ -1607,10 +1668,7 @@ impl Editor {
                     3,
                     "COMBOBOX",
                     "",
-                    CBS_OWNERDRAWFIXED as u32
-                        | CBS_HASSTRINGS as u32
-                        | WS_VSCROLL
-                        | WS_TABSTOP,
+                    WS_VSCROLL | WS_TABSTOP,
                 )?;
                 populate(
                     row.c(3),
@@ -2239,15 +2297,17 @@ impl Editor {
         let mut widest = 0;
         unsafe {
             let dc = GetDC(self.window.0);
-            let old = SelectObject(dc, self.font.0);
-            for (en, zh) in TABS {
-                let text = wide(self.cfg.tr(en, zh));
-                let mut size = SIZE::default();
-                GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
-                widest = widest.max(size.cx);
+            if !dc.is_null() {
+                let old = SelectObject(dc, self.font.0);
+                for (en, zh) in TABS {
+                    let text = wide(self.cfg.tr(en, zh));
+                    let mut size = SIZE::default();
+                    GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+                    widest = widest.max(size.cx);
+                }
+                SelectObject(dc, old);
+                ReleaseDC(self.window.0, dc);
             }
-            SelectObject(dc, old);
-            ReleaseDC(self.window.0, dc);
         }
         sidebar_size(total, self.dpi, widest)
     }
@@ -2389,8 +2449,14 @@ impl Editor {
             } else {
                 self.position_visible_rows();
             }
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                nPos: self.scroll[1],
+                ..Default::default()
+            };
             unsafe {
-                SetScrollPos(self.panes[1], SB_VERT, self.scroll[1], 1);
+                SetScrollInfo(self.panes[1], SB_VERT, &info, 1);
             }
             self.update_search_highlight();
             return Ok(());
@@ -2431,7 +2497,13 @@ impl Editor {
                 EndDeferWindowPos(batch);
             }
             if pane == 1 {
-                SetScrollPos(self.panes[pane], SB_VERT, self.scroll[pane], 1);
+                let info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_POS,
+                    nPos: self.scroll[pane],
+                    ..Default::default()
+                };
+                SetScrollInfo(self.panes[pane], SB_VERT, &info, 1);
             }
         }
         self.update_search_highlight();
@@ -2584,14 +2656,11 @@ impl Editor {
                 .get(*i)
                 .is_some_and(|r| r.field.section == "general" && r.field.key == "language")
         });
-        for &index in &self.dirty {
-            if let Some(row) = self.rows.get(index)
-                && self.selected.as_ref() == Some(&row.field.key)
-                && row.field.section == "presets"
-            {
-                self.selected = Some(caption(row.c(3)).trim().to_owned());
-            }
-        }
+        let next_selected = self.dirty.iter().find_map(|&index| {
+            let row = self.rows.get(index)?;
+            (self.selected.as_ref() == Some(&row.field.key) && row.field.section == "presets")
+                .then(|| caption(row.c(3)).trim().to_owned())
+        });
         let saved = match config::save_settings(&self.path, &self.original, &draft) {
             Ok(saved) => saved,
             Err(error) => {
@@ -2606,6 +2675,7 @@ impl Editor {
                         );
                     }
                 }
+                let _ = self.layout();
                 // The edits themselves are valid, so the file is busy, read-only or was
                 // changed meanwhile. Nothing else would try again: retry until it works
                 // instead of leaving the edits unsaved once the message fades.
@@ -2615,6 +2685,9 @@ impl Editor {
                 return Err(error);
             }
         };
+        if let Some(selected) = next_selected {
+            self.selected = Some(selected);
+        }
         self.doc = saved.parse::<DocumentMut>().map_err(|e| e.to_string())?;
         self.original = saved;
         self.search.stale = true;
@@ -3081,6 +3154,7 @@ impl Editor {
         let array = draft[&section][&key]
             .as_array_mut()
             .ok_or("font_fallbacks")?;
+        let mut next_selection = None;
         if action == 4 {
             if array.len() >= 3 {
                 return Err(self
@@ -3090,32 +3164,56 @@ impl Editor {
             }
             if !array.iter().any(|font| font.as_str() == Some(picked.as_str())) {
                 array.push(picked);
+                next_selection = Some(array.len() - 1);
             }
         } else if selected >= 0 && (selected as usize) < array.len() {
             let selected = selected as usize;
             if action == 5 {
                 array.remove(selected);
+                if !array.is_empty() {
+                    next_selection = Some(selected.min(array.len() - 1));
+                }
             } else if action == 6 && selected > 0 {
                 let font = array.remove(selected);
                 array.insert(selected - 1, font);
+                next_selection = Some(selected - 1);
             } else if action == 7 && selected + 1 < array.len() {
                 let font = array.remove(selected);
                 array.insert(selected + 1, font);
+                next_selection = Some(selected + 1);
             }
         }
-        self.commit_document(draft)
+        self.commit_document(draft)?;
+        if let Some(pos) = next_selection
+            && let Some(row) = self
+                .rows
+                .iter()
+                .find(|r| r.field.section == section && r.field.key == key)
+        {
+            send(row.c(0), LB_SETCURSEL, pos, 0);
+        }
+        Ok(())
     }
     fn reorder_font(&mut self, index: usize, from: usize, to: usize) -> Result<(), String> {
-        self.save()?;
         let row = self.rows.get(index).ok_or("Font list")?;
+        let section = row.field.section.clone();
+        let key = row.field.key.clone();
+        self.save()?;
         let mut draft = self.doc.clone();
-        let array = draft[&row.field.section][&row.field.key]
+        let array = draft[&section][&key]
             .as_array_mut()
             .ok_or("Font list")?;
         if from < array.len() && to < array.len() && from != to {
             let font = array.remove(from);
             array.insert(to, font);
             self.commit_document(draft)?;
+            if let Some(row) = self
+                .rows
+                .iter()
+                .find(|r| r.field.section == section && r.field.key == key)
+            {
+                send(row.c(0), LB_SETCURSEL, to, 0);
+            }
         }
         Ok(())
     }
@@ -3124,12 +3222,13 @@ impl Editor {
         let rgb = u32::from_str_radix(caption(row.c(0)).trim_start_matches('#'), 16).unwrap_or(0);
         // ChooseColorW pumps messages. Queue the dialog so it runs after the editor
         // RefCell is released; opening it here drops activate, timer, and save messages.
-        COLOR_REQUEST.with(|slot| {
-            slot.set(Some(ColorRequest {
+        COLOR_REQUEST.with_borrow_mut(|slot| {
+            *slot = Some(ColorRequest {
                 owner: self.window.0,
                 rgb,
-                index,
-            }));
+                section: row.field.section.clone(),
+                key: row.field.key.clone(),
+            });
         });
         Ok(())
     }
@@ -3767,7 +3866,12 @@ fn settings_command(id: i32, event: u32, sender: HWND, confirm: impl FnOnce(HWND
             && row.c(0) == sender
             && row.field.section == "general"
             && row.field.key == "elevate"
-            && editor.doc["general"]["elevate"].as_bool() == Some(false)
+            && editor
+                .doc
+                .get("general")
+                .and_then(|s| s.get("elevate"))
+                .and_then(Item::as_bool)
+                == Some(false)
             && send(sender, BM_GETCHECK, 0, 0) == 1
         {
             send(sender, BM_SETCHECK, 0, 0);
@@ -3783,13 +3887,32 @@ fn settings_command(id: i32, event: u32, sender: HWND, confirm: impl FnOnce(HWND
         if !confirm(owner, &text) {
             return;
         }
-        send(sender, BM_SETCHECK, 1, 0);
+        // Re-locate the live elevate checkbox in case WM_TIMER rebuilt rows during MessageBoxW.
+        with_editor(|editor| {
+            let Some((index, row)) = editor
+                .rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.field.section == "general" && row.field.key == "elevate")
+            else {
+                return Ok(());
+            };
+            let live_hwnd = row.c(0);
+            if live_hwnd.is_null() {
+                return Ok(());
+            }
+            send(live_hwnd, BM_SETCHECK, 1, 0);
+            let live_id = BASE + index as i32 * STRIDE;
+            editor.command(live_id, event, live_hwnd)
+        });
+        open_color_dialog();
+        return;
     }
     with_editor(|editor| editor.command(id, event, sender));
     open_color_dialog();
 }
 fn open_color_dialog() {
-    let Some(request) = COLOR_REQUEST.with(Cell::take) else {
+    let Some(request) = COLOR_REQUEST.with_borrow_mut(Option::take) else {
         return;
     };
     let mut colors = [0u32; 16];
@@ -3806,7 +3929,11 @@ fn open_color_dialog() {
     }
     let result = dialog.rgbResult;
     with_editor(|editor| {
-        let Some(row) = editor.rows.get(request.index) else {
+        let Some((index, row)) = editor.rows.iter().enumerate().find(|(_, row)| {
+            row.field.section == request.section
+                && row.field.key == request.key
+                && matches!(row.field.kind, Kind::Color(_))
+        }) else {
             return Ok(());
         };
         let channels = [row.c(3), row.c(4), row.c(5)];
@@ -3816,7 +3943,7 @@ fn open_color_dialog() {
         {
             set_text(control, &n.to_string());
         }
-        editor.dirty.insert(request.index);
+        editor.dirty.insert(index);
         editor.save()
     });
 }
@@ -3864,6 +3991,10 @@ fn size_dropdown(root: HWND, combo: HWND, position: &mut WINDOWPOS) {
     }
 }
 fn forward_search_wheel(root: HWND, wp: WPARAM, lp: LPARAM) -> bool {
+    thread_local! { static FORWARDING: Cell<bool> = const { Cell::new(false) }; }
+    if FORWARDING.with(Cell::get) {
+        return true;
+    }
     // SAFETY: the UI thread owns the list; Windows supplies signed screen coordinates.
     unsafe {
         let list = GetDlgItem(root, SEARCH_RESULTS);
@@ -3877,6 +4008,14 @@ fn forward_search_wheel(root: HWND, wp: WPARAM, lp: LPARAM) -> bool {
             && GetWindowRect(list, &mut rect) != 0
             && PtInRect(&rect, point) != 0
         {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    FORWARDING.with(|active| active.set(false));
+                }
+            }
+            FORWARDING.with(|active| active.set(true));
+            let _guard = Guard;
             SendMessageW(list, WM_MOUSEWHEEL, wp, lp);
             return true;
         }
@@ -3919,7 +4058,10 @@ unsafe extern "system" fn control_proc(
                     w!("ShortcutCapture"),
                     w!("ShortcutZh"),
                     w!("OwnerCombo"),
+                    w!("ComboEdit"),
                     w!("SettingsCombo"),
+                    w!("RequestedHeight"),
+                    w!("SelectedTab"),
                     w!("Separator"),
                     w!("FontPicker"),
                     w!("DragIndex"),
@@ -3930,6 +4072,45 @@ unsafe extern "system" fn control_proc(
                 ],
             );
             RemoveWindowSubclass(hwnd, Some(control_proc), 1);
+            return DefSubclassProc(hwnd, message, wp, lp);
+        }
+        let combo_edit = GetPropW(hwnd, w!("ComboEdit"));
+        if !combo_edit.is_null() {
+            match message {
+                WM_MOUSEMOVE => {
+                    PostMessageW(root as HWND, HOVER, combo_edit as usize, -1);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                }
+                WM_MOUSELEAVE => {
+                    PostMessageW(root as HWND, HOVER, 0, 0);
+                }
+                WM_MOUSEWHEEL => {
+                    let wheel = (wp >> 16) as u16 as i16 as i32;
+                    let modified = GetKeyState(0x11) < 0 || GetKeyState(0x10) < 0;
+                    if send(combo_edit, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                        let mut info = COMBOBOXINFO {
+                            cbSize: size_of::<COMBOBOXINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetComboBoxInfo(combo_edit, &mut info) != 0
+                            && !info.hwndList.is_null()
+                            && !modified
+                        {
+                            scroll_list(info.hwndList, wheel);
+                        }
+                        return 0;
+                    }
+                    PostMessageW(root as HWND, WM_MOUSEWHEEL, wp, lp);
+                    return 0;
+                }
+                _ => {}
+            }
             return DefSubclassProc(hwnd, message, wp, lp);
         }
         let mut class = [0u16; 32];
@@ -4077,6 +4258,9 @@ unsafe extern "system" fn control_proc(
         {
             let result = DefSubclassProc(hwnd, message, wp, lp);
             let dc = GetDC(hwnd);
+            if dc.is_null() {
+                return result;
+            }
             let old = SelectObject(dc, send(hwnd, WM_GETFONT, 0, 0) as HFONT);
             let mut metrics = TEXTMETRICW::default();
             GetTextMetricsW(dc, &mut metrics);
@@ -4265,6 +4449,7 @@ unsafe extern "system" fn pane_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                         w!("SearchRight"),
                         w!("SearchBottom"),
                         w!("WheelRemain"),
+                        w!("LayoutBusy"),
                         w!("Separator"),
                         w!("SettingsTheme"),
                     ],
@@ -4612,6 +4797,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             1
         }
         WM_CLOSE => {
+            drain_commands(hwnd);
             let mut question = None;
             with_editor(|e| {
                 match e.save() {
@@ -4647,21 +4833,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         }
         WM_ENDSESSION => {
             if wp != 0 {
+                drain_commands(hwnd);
                 with_editor(|e| e.save());
             }
             0
         }
         APP_EXIT => {
-            if !UPDATING.with(Cell::get) {
-                // Synchronous interprocess messages can overtake posted EN_CHANGE notices.
-                // Drain those first so an immediate tray exit still saves the final keystroke.
-                unsafe {
-                    let mut command = MSG::default();
-                    while PeekMessageW(&mut command, hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE) != 0 {
-                        DispatchMessageW(&command);
-                    }
-                }
-            }
+            drain_commands(hwnd);
             let mut accepted = false;
             let mut handled = false;
             with_editor(|editor| {
@@ -4696,7 +4874,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             if handled && !accepted {
                 // The caller refuses to exit; show where the unsaved field is.
                 unsafe {
-                    ShowWindowAsync(hwnd, SW_RESTORE);
+                    let show = if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    ShowWindowAsync(hwnd, show);
                     SetForegroundWindow(hwnd);
                 }
             }
@@ -4729,6 +4912,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         _ => unsafe { DefWindowProcW(hwnd, message, wp, lp) },
     }
 }
+fn drain_commands(hwnd: HWND) {
+    if !UPDATING.with(Cell::get) {
+        // Synchronous close/exit messages can overtake async WM_COMMAND posts from pane_proc.
+        unsafe {
+            let mut command = MSG::default();
+            while PeekMessageW(&mut command, hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE) != 0 {
+                DispatchMessageW(&command);
+            }
+        }
+    }
+}
 pub fn run(path: &Path) -> Result<(), String> {
     unsafe {
         let mutex = CreateMutexW(null(), 0, crate::identity::mutex(true).as_ptr());
@@ -4740,7 +4934,12 @@ pub fn run(path: &Path) -> Result<(), String> {
         if status == ERROR_ALREADY_EXISTS {
             let hwnd = FindWindowW(CLASS, null());
             if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_RESTORE);
+                let show = if IsIconic(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                ShowWindow(hwnd, show);
                 SetForegroundWindow(hwnd);
                 PostMessageW(hwnd, SEARCH_FOCUS, 0, 0);
             }
@@ -4765,16 +4964,18 @@ pub fn run(path: &Path) -> Result<(), String> {
                 Some(pane_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ),
         ] {
-            let class = WNDCLASSW {
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: proc,
-                hInstance: GetModuleHandleW(null()),
+                hInstance: instance,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hIcon: LoadIconW(GetModuleHandleW(null()), crate::tray::APP_ICON),
+                hIcon: LoadIconW(instance, crate::tray::APP_ICON),
                 hbrBackground: null_mut(),
                 lpszClassName: name,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(err());
             }
         }
@@ -4889,7 +5090,7 @@ pub fn run(path: &Path) -> Result<(), String> {
             live: false,
             selected: None,
             pending: None,
-            dirty: HashSet::new(),
+            dirty: BTreeSet::new(),
             disk_check: Instant::now(),
             overlay: Overlay::new()?,
             preview: Preview::new()?,
@@ -5013,11 +5214,7 @@ fn message_loop(hwnd: HWND, timer: HANDLE) -> Result<(), String> {
                         if msg.message == WM_QUIT {
                             return Ok(());
                         }
-                        if msg.hwnd.is_null() && msg.message == input::MOVE {
-                            with_editor(|e| e.moved(input::moved()));
-                        } else if msg.message == input::CANCEL {
-                            with_editor(|e| e.escape());
-                        } else if IsDialogMessageW(hwnd, &msg) == 0 {
+                        if IsDialogMessageW(hwnd, &msg) == 0 {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
@@ -5510,7 +5707,7 @@ mod tests {
             live: true,
             selected: None,
             pending: None,
-            dirty: HashSet::new(),
+            dirty: BTreeSet::new(),
             disk_check: Instant::now(),
             overlay: Overlay::new().unwrap(),
             preview: Preview::new().unwrap(),

@@ -1,7 +1,12 @@
 fn main() -> std::io::Result<()> {
-    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || !matches!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("x86_64" | "aarch64")
+        )
+    {
         return Err(std::io::Error::other(
-            "WinSizeP supports x64 only; build with --target x86_64-pc-windows-msvc",
+            "WinSizeP supports Windows x64 and ARM64 only; build with --target x86_64-pc-windows-msvc or aarch64-pc-windows-msvc",
         ));
     }
     let icon = "assets/winsizep.ico";

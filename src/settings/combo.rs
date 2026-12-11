@@ -194,11 +194,16 @@ fn rebuild(combo: HWND, search: &Search, indices: &[usize]) {
         cbSize: size_of::<COMBOBOXINFO>() as u32,
         ..Default::default()
     };
-    unsafe {
-        GetComboBoxInfo(combo, &mut info);
+    let list = if unsafe { GetComboBoxInfo(combo, &mut info) } != 0 && !info.hwndList.is_null() {
+        Some(info.hwndList)
+    } else {
+        None
+    };
+    let list_visible =
+        list.is_some_and(|hwnd| unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE != 0);
+    if let Some(hwnd) = list {
+        send(hwnd, WM_SETREDRAW, 0, 0);
     }
-    let list_visible = unsafe { GetWindowLongW(info.hwndList, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
-    send(info.hwndList, WM_SETREDRAW, 0, 0);
     send(combo, WM_SETREDRAW, 0, 0);
     send(combo, CB_RESETCONTENT, 0, 0);
     let bytes: usize = indices
@@ -228,27 +233,31 @@ fn rebuild(combo: HWND, search: &Search, indices: &[usize]) {
         send(combo, CB_SETITEMDATA, row as usize, -1);
     }
     send(combo, WM_SETREDRAW, 1, 0);
-    send(info.hwndList, WM_SETREDRAW, 1, 0);
+    if let Some(hwnd) = list {
+        send(hwnd, WM_SETREDRAW, 1, 0);
+    }
     unsafe {
         InvalidateRect(combo, std::ptr::null(), 1);
-        InvalidateRect(info.hwndList, std::ptr::null(), 1);
-        if list_visible {
-            // CB_SHOWDROPDOWN(TRUE) does not resize a list that is already open.
-            // A height change re-enters size_dropdown through WM_WINDOWPOSCHANGING.
-            let mut rect = RECT::default();
-            if GetWindowRect(info.hwndList, &mut rect) != 0 {
-                SetWindowPos(
-                    info.hwndList,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    (rect.right - rect.left).max(1),
-                    1,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                );
+        if let Some(hwnd) = list {
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+            if list_visible {
+                // CB_SHOWDROPDOWN(TRUE) does not resize a list that is already open.
+                // A height change re-enters size_dropdown through WM_WINDOWPOSCHANGING.
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect) != 0 {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        (rect.right - rect.left).max(1),
+                        1,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
             }
-        } else {
-            ShowWindow(info.hwndList, SW_HIDE);
         }
     }
     SEARCHES.with_borrow_mut(|all| {

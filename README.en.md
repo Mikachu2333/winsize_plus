@@ -19,11 +19,11 @@ Run `winsizep.exe`. Open Settings or pause input capture from the tray menu.
 | Drag a highlighted shared edge | Resize adjacent windows together |
 | Q/W/E, A/S/D, Z/X/C | Select one of nine default regions |
 | Top-row 1–4 | Select one of four default regions |
-| G | Center at 60% of the work area's width and height |
+| G | Center at 74% × 76% of the work area |
 | Middle click / F | Center / maximize |
 | P / L | Toggle always on top / crosshair |
 | M / K | Toggle mouse / keyboard annotations |
-| Grave key | Enter a region, layout or command in the floating tip bar |
+| Grave key | Enter a region, layout or command (e.g. `cross` for crosshair) in the floating tip bar; commands take precedence over conflicting region shortcuts |
 | H | Show the current shortcut help |
 
 Use these actions after Alt activation. Customize shortcuts, mouse buttons, regions and the UI font in Settings. Dropdowns support search, and changes save automatically. See tray Help and the setting descriptions for details.
@@ -32,7 +32,7 @@ Run WinSizeP as administrator to control elevated windows.
 
 ## Build
 
-Requires Windows x64, Rust 1.88+ with the MSVC toolchain, and the Windows SDK.
+Requires Windows x64 or ARM64, Rust 1.88+ with the MSVC toolchain, and the Windows SDK.
 
 ```powershell
 cargo build --release

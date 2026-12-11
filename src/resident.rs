@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -518,7 +518,7 @@ impl App {
                         ..Default::default()
                     },
                 };
-                if req.geometry() {
+                if req.geometry() || req.top.is_some() {
                     self.apply_geometry(self.window, req, desktop::cursor()?)?;
                 } else {
                     desktop::apply(self.window, &req, &self.cfg, &self.path, desktop::cursor()?)?;
@@ -538,13 +538,6 @@ impl App {
                     self.snapshot = Some(loaded.bytes);
                     self.notice(self.cfg.tr("Excluded", "已排除"))?;
                     input::configure(&self.cfg)?;
-                } else if name == "top" {
-                    let top = desktop::topmost(self.window)?;
-                    self.notice(if top {
-                        self.cfg.tr("Always on top enabled", "已置顶")
-                    } else {
-                        self.cfg.tr("Always on top disabled", "已取消置顶")
-                    })?;
                 }
                 Ok(())
             }
@@ -785,7 +778,6 @@ impl App {
                 Ok(())
             }
             input::ARMED | input::ALT_HOLD => self.begin_alt_preview(msg.wParam as HWND),
-            input::ALT_RELEASE => Ok(()),
             input::CONFIRM => {
                 if self.preview.count() > 0 {
                     self.finish_selection(self.preview.selection_rect())?;
@@ -953,6 +945,9 @@ impl App {
     fn deadlines(&mut self) -> Result<(), String> {
         input::operation_pending(self.operations.pending());
         self.operations.poll()?;
+        if let Some(text) = self.operations.take_notice() {
+            self.notice(&text)?;
+        }
         // One marker failure must not skip casts, preview ticks, or a pending reload.
         // poll() has already synced every other badge.
         let marker_error = self.topmost.poll().err();
@@ -1048,21 +1043,22 @@ pub fn run(
     fallback: &mut Option<Config>,
 ) -> Result<crate::ResidentExit, String> {
     unsafe {
-        let mut handle = CreateMutexW(null(), 0, crate::identity::mutex(false).as_ptr());
-        if handle.is_null() && GetLastError() == ERROR_ACCESS_DENIED {
-            if running() {
-                return Ok(crate::ResidentExit::Quit);
+        let mutex_name = crate::identity::mutex(false);
+        let (handle, status) = match crate::security::instance_mutex(&mutex_name) {
+            Ok(pair) => pair,
+            Err((ERROR_ACCESS_DENIED, _)) => {
+                if running() {
+                    return Ok(crate::ResidentExit::Quit);
+                }
+                // Previous elevated instance exited between CreateMutexExW and OpenMutexW; retry once.
+                match crate::security::instance_mutex(&mutex_name) {
+                    Ok(pair) => pair,
+                    Err((ERROR_ACCESS_DENIED, _)) => return Ok(crate::ResidentExit::Quit),
+                    Err((_, error)) => return Err(error),
+                }
             }
-            // Previous elevated instance exited between CreateMutexW and OpenMutexW; retry once.
-            handle = CreateMutexW(null(), 0, crate::identity::mutex(false).as_ptr());
-        }
-        if handle.is_null() {
-            if GetLastError() == ERROR_ACCESS_DENIED {
-                return Ok(crate::ResidentExit::Quit);
-            }
-            return Err(err());
-        }
-        let status = GetLastError();
+            Err((_, error)) => return Err(error),
+        };
         let _instance = Instance(handle);
         if status == ERROR_ALREADY_EXISTS {
             return Ok(crate::ResidentExit::Quit);
@@ -1276,6 +1272,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ptr::null;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::{
         System::LibraryLoader::GetModuleHandleW,
@@ -1649,11 +1646,6 @@ mod tests {
         );
         assert!(app.overlay.tip_text().contains("Esc"));
         assert!(!app.overlay.tip_text().contains("Q /"));
-        app.handle_event(MSG {
-            message: input::ALT_RELEASE,
-            ..Default::default()
-        })
-        .unwrap();
         assert!(app.preview.visible());
         app.handle_event(MSG {
             message: input::POINTER_DOWN,

@@ -49,13 +49,19 @@ pub fn parse(text: &str, cfg: &Config) -> Result<Command, String> {
     }
     let action = cfg.action(text);
     if crate::config::ACTIONS.contains(&action.as_str()) || cfg.presets.contains_key(&action) {
-        Ok(Command::Action(action))
-    } else {
-        Err(format!(
-            "{}: {text}",
-            cfg.tr("Unknown region or command", "未知分区或命令")
-        ))
+        return Ok(Command::Action(action));
     }
+    // Commands take precedence above; only non-conflicting region shortcuts fall back here.
+    if let Some(vk) = crate::config::vk(text)
+        && let Some(target) = cfg.keys.get(&vk)
+        && cfg.presets.contains_key(target)
+    {
+        return Ok(Command::Action(target.clone()));
+    }
+    Err(format!(
+        "{}: {text}",
+        cfg.tr("Unknown region or command", "未知分区或命令")
+    ))
 }
 
 struct Appearance {
@@ -854,6 +860,12 @@ mod tests {
         assert!(parse("0|broken|100sw|50sh", &cfg).is_err());
         assert!(parse("does not exist", &cfg).is_err());
         assert!(matches!(parse("pin",&cfg).unwrap(), Command::Action(a) if a == "top"));
+        assert!(matches!(parse("cross",&cfg).unwrap(), Command::Action(a) if a == "cross"));
+        // Region shortcut resolves when no command conflicts, while a command takes precedence.
+        assert!(matches!(parse("G",&cfg).unwrap(), Command::Action(a) if a == "center"));
+        doc["commands"]["G"] = toml_edit::value("Guide");
+        let conflicting = Config::parse(&doc).unwrap();
+        assert!(matches!(parse("G",&conflicting).unwrap(), Command::Action(a) if a == "guide"));
     }
     #[test]
     fn prompt_height_fits_status_box_at_small_fonts_and_high_dpi() {
