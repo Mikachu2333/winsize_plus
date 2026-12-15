@@ -257,15 +257,13 @@ impl App {
         self.overlay.hide_tip()
     }
     fn load(&mut self, automatic: bool) -> Result<(), String> {
-        // One snapshot read serves both the unchanged check and the reload; comparing the
-        // committed bytes avoids a second worker read and a torn comparison.
-        let loaded = config::load_snapshot(&self.path, None)?;
-        if automatic
-            && loaded.write_error.is_none()
-            && self.snapshot.as_deref() == Some(loaded.bytes.as_slice())
-        {
-            return Ok(());
-        }
+        let loaded = match (automatic, self.snapshot.as_deref()) {
+            (true, Some(previous)) => match config::reload_if_changed(&self.path, previous)? {
+                Some(loaded) => loaded,
+                None => return Ok(()),
+            },
+            _ => config::load_snapshot(&self.path, None)?,
+        };
         let mut cfg = loaded.config;
         let snapshot = loaded.bytes;
         let unsaved = loaded.write_error;

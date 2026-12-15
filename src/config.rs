@@ -1888,11 +1888,30 @@ pub fn load(path: &Path, edit: Option<(&Identity, Switch)>) -> Result<Config, St
 /// All returned values describe the same read (or the same committed write), except
 /// when a repair could not be stored: see `Loaded::write_error`.
 pub fn load_snapshot(path: &Path, edit: Option<(&Identity, Switch)>) -> Result<Loaded, String> {
-    crate::config_access::run(|| load_snapshot_inner(path, edit))?
+    crate::config_access::run(|| {
+        let _lock = lock()?;
+        let (bytes, new) = read_snapshot(path)?;
+        let text = decode(&bytes)?;
+        apply_snapshot(path, bytes, text, new, edit)
+    })?
 }
-fn load_snapshot_inner(path: &Path, edit: Option<(&Identity, Switch)>) -> Result<Loaded, String> {
-    let _lock = lock()?;
-    let (bytes, new) = match fs::read(path) {
+
+/// Compare under the same lock as repair. Failed repairs can themselves wake the
+/// folder watcher by creating a temporary file beside the unchanged source.
+pub fn reload_if_changed(path: &Path, previous: &[u8]) -> Result<Option<Loaded>, String> {
+    crate::config_access::run(|| {
+        let _lock = lock()?;
+        let (bytes, new) = read_snapshot(path)?;
+        if !new && bytes == previous {
+            return Ok(None);
+        }
+        let text = decode(&bytes)?;
+        apply_snapshot(path, bytes, text, new, None).map(Some)
+    })?
+}
+
+fn read_snapshot(path: &Path) -> Result<(Vec<u8>, bool), String> {
+    Ok(match fs::read(path) {
         Ok(bytes) => (bytes, false),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let legacy = path.with_file_name("winsizep_config");
@@ -1905,8 +1924,16 @@ fn load_snapshot_inner(path: &Path, edit: Option<(&Identity, Switch)>) -> Result
             }
         }
         Err(err) => return Err(crate::config_access::error(path, &err.to_string())),
-    };
-    let text = decode(&bytes)?;
+    })
+}
+
+fn apply_snapshot(
+    path: &Path,
+    bytes: Vec<u8>,
+    text: String,
+    new: bool,
+    edit: Option<(&Identity, Switch)>,
+) -> Result<Loaded, String> {
     let (mut doc, repaired) = document(&text)?;
     migrate(&mut doc)?;
     let mut config = recover(&mut doc)?;
@@ -2705,6 +2732,30 @@ My = "Center"
             assert!(doc["presets"].get(name).is_some());
             assert_eq!(doc["keys"]["Q"].as_str(), Some(name));
         }
+    }
+    #[test]
+    fn unchanged_failed_repair_does_not_retry_until_explicit_reload() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("winsizep-repair-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.toml");
+        fs::write(&path, help().replacen("fps = 30", "fps = 'bad'", 1)).unwrap();
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let first = load_snapshot(&path, None).unwrap();
+        assert!(first.write_error.is_some());
+        drop(reader);
+        assert!(reload_if_changed(&path, &first.bytes).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), first.bytes);
+        let repaired = load_snapshot(&path, None).unwrap();
+        assert!(repaired.write_error.is_none());
+        assert_ne!(repaired.bytes, first.bytes);
+        assert!(reload_if_changed(&path, &first.bytes).unwrap().is_some());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
     }
     #[test]
     fn snapshot_keeps_the_version_that_was_actually_parsed() {
