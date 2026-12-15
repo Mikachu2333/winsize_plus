@@ -357,7 +357,6 @@ pub fn run<T: Send>(action: impl FnOnce() -> T + Send) -> Result<T, String> {
     })
 }
 
-#[cfg(test)]
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     run(|| std::fs::read(path))?.map_err(|e| error(path, &e.to_string()))
 }
