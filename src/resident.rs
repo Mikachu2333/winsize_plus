@@ -1787,6 +1787,9 @@ mod tests {
             }
             app.preview_check = Some(Instant::now());
             let resume = input::tests::pause_worker();
+            // Expiry intentionally waits for queued gestures. Isolate the empty
+            // queue case after the worker stops producing desktop events.
+            input::clear_pending_queues();
             let started = Instant::now();
             let result = app.deadlines();
             let elapsed = started.elapsed();
