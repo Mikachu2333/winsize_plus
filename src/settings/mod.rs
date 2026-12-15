@@ -2497,7 +2497,7 @@ impl Editor {
         unsafe {
             let mut child = GetWindow(self.panes[pane], GW_CHILD);
             let mut batch = BeginDeferWindowPos(64);
-            while !child.is_null() {
+            while !child.is_null() && !batch.is_null() {
                 if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0
                     || GetDlgCtrlID(child) == 99
                 {
@@ -2524,8 +2524,9 @@ impl Editor {
                 );
                 child = GetWindow(child, GW_HWNDNEXT);
             }
-            if !batch.is_null() {
-                EndDeferWindowPos(batch);
+            if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+                // Recompute absolute positions even if a failed batch moved some children.
+                return self.layout();
             }
             if pane == 1 {
                 let info = SCROLLINFO {
