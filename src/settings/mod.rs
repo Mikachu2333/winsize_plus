@@ -1133,7 +1133,7 @@ impl Editor {
     }
     fn error(&self, text: &str) {
         // Automatic save retries must not keep the same error visible forever.
-        if self.save_error.get() && self.last_error.borrow().as_deref() == Some(text) {
+        if self.last_error.borrow().as_deref() == Some(text) {
             return;
         }
         self.show_status(text, true);
@@ -1184,7 +1184,6 @@ impl Editor {
         {
             self.status_until.set(None);
             self.save_error.set(false);
-            self.last_error.borrow_mut().take();
             set_text(self.status, "");
             self.layout_status();
         }
