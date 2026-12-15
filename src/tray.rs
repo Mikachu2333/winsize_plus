@@ -268,7 +268,7 @@ impl Tray {
     pub fn menu(
         &self,
         cfg: &Config,
-        paused: bool,
+        paused: Option<bool>,
         flags: usize,
         anchor: isize,
         mut tick: impl FnMut(),
@@ -294,10 +294,10 @@ impl Tray {
         let entries = [
             (
                 "pause",
-                if paused {
-                    cfg.tr("Enable", "启用")
-                } else {
-                    cfg.tr("Pause", "暂停")
+                match paused {
+                    Some(true) => cfg.tr("Resume", "恢复捕获"),
+                    Some(false) => cfg.tr("Pause", "暂停"),
+                    None => cfg.tr("Changing capture…", "正在切换捕获状态…"),
                 },
             ),
             ("", ""),
@@ -360,7 +360,13 @@ impl Tray {
                 let mut text = wide(label);
                 let item = MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_ID | MIIM_FTYPE | if label.is_empty() { 0 } else { MIIM_STRING },
+                    fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE
+                        | if label.is_empty() { 0 } else { MIIM_STRING },
+                    fState: if index == 0 && paused.is_none() {
+                        MFS_DISABLED
+                    } else {
+                        MFS_ENABLED
+                    },
                     fType: if label.is_empty() {
                         MFT_SEPARATOR
                     } else {
@@ -528,7 +534,7 @@ mod tests {
         let mut released = false;
         let mut faded = false;
         let result = tray
-            .menu(&cfg, false, 2, 0, || {
+            .menu(&cfg, Some(false), 2, 0, || {
                 if !released {
                     cast.mouse(2, crate::mouse_cast::RELEASE, point, &cfg)
                         .unwrap();

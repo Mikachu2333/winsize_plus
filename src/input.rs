@@ -40,6 +40,7 @@ pub const CONFIRM: u32 = WM_APP + 19;
 pub const COMMAND_SUBMIT: u32 = WM_APP + 20;
 pub const COMMAND_CANCEL: u32 = WM_APP + 21;
 pub const REGION_WHEEL: u32 = WM_APP + 22;
+pub const PAUSE_DONE: u32 = WM_APP + 23;
 pub fn prompt_event(window: HWND, submit: bool) {
     let token = unsafe { GetPropW(window, windows_sys::core::w!("CommandToken")) } as usize;
     if token == 0 {
@@ -138,9 +139,6 @@ struct PointerAction {
     canceled: bool,
 }
 thread_local! {static INPUT:RefCell<Input>=RefCell::new(Input::default());}
-/// Pause state published by the hook worker so the UI thread can re-read the actual
-/// state after a request times out instead of trusting its own optimistic copy.
-static PAUSED: AtomicBool = AtomicBool::new(false);
 thread_local! {static KEYBOARD_HOOK: Cell<HHOOK> = const {Cell::new(null_mut())};}
 thread_local! {
     static EVENTS: RefCell<Option<EventSender>> = const { RefCell::new(None) };
@@ -1358,7 +1356,7 @@ pub fn configure(cfg: &Config) -> Result<(), String> {
         })
     })?
 }
-fn clear_pending_queues() {
+pub fn clear_pending_queues() {
     DEFERRED.with_borrow_mut(VecDeque::clear);
     INBOX.with_borrow(|inbox| {
         if let Some(inbox) = inbox {
@@ -1375,68 +1373,74 @@ fn clear_pending_queues() {
         }
     });
 }
-pub fn paused() -> bool {
-    PAUSED.load(Ordering::Acquire)
-}
-pub fn set_paused(paused: bool) -> Result<(), String> {
-    if !paused {
-        // When resuming, drain and reset stale latches BEFORE re-installing live hooks
-        // so fresh hook events arriving right after resume are never discarded or stalled.
-        clear_pending_queues();
-    }
-    on_hook(move || {
-        INPUT.with_borrow_mut(|input| {
-            if input.paused == paused {
-                PAUSED.store(paused, Ordering::Release);
-                return Ok(());
+fn change_hooks(paused: bool) -> Result<(), String> {
+    INPUT.with_borrow_mut(|input| {
+        if input.paused == paused {
+            return Ok(());
+        }
+        // SAFETY: hooks are installed and removed on their owning worker thread.
+        unsafe {
+            if paused {
+                let hook = KEYBOARD_HOOK.with(|slot| slot.replace(null_mut()));
+                if !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
+                }
+            } else {
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(keyboard),
+                    GetModuleHandleW(null()),
+                    0,
+                );
+                if hook.is_null() {
+                    return Err(err());
+                }
+                KEYBOARD_HOOK.with(|slot| slot.set(hook));
             }
-            // Publish the committed state before touching hooks: if this action started
-            // before the UI timed out, the UI must observe the new state, not its old copy.
-            PAUSED.store(paused, Ordering::Release);
-            // SAFETY: hooks are installed and removed on their owning worker thread.
+        }
+        input.paused = paused;
+        input.reset_gesture();
+        if let Err(error) = input.update_mouse() {
+            // A failed resume leaves capture paused as the tray still reports.
+            input.paused = true;
             unsafe {
-                if paused {
-                    let hook = KEYBOARD_HOOK.with(|slot| slot.replace(null_mut()));
-                    if !hook.is_null() {
-                        UnhookWindowsHookEx(hook);
-                    }
-                } else {
-                    let hook = SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(keyboard),
-                        GetModuleHandleW(null()),
-                        0,
-                    );
-                    if hook.is_null() {
-                        PAUSED.store(true, Ordering::Release);
-                        return Err(err());
-                    }
-                    KEYBOARD_HOOK.with(|slot| slot.set(hook));
+                let hook = KEYBOARD_HOOK.with(|slot| slot.replace(null_mut()));
+                if !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
                 }
             }
-            input.paused = paused;
-            input.reset_gesture();
-            if let Err(error) = input.update_mouse() {
-                // A failed resume leaves capture paused as the tray still reports.
-                input.paused = true;
-                PAUSED.store(true, Ordering::Release);
-                unsafe {
-                    let hook = KEYBOARD_HOOK.with(|slot| slot.replace(null_mut()));
-                    if !hook.is_null() {
-                        UnhookWindowsHookEx(hook);
-                    }
-                }
-                return Err(error);
-            }
-            Ok(())
-        })
-    })??;
-    if paused {
-        // When pausing, hooks are already uninstalled: drain and reset latches afterward
-        // so no residual MOVE or SCROLL_READY latch remains stuck set.
+            return Err(error);
+        }
+        Ok(())
+    })
+}
+
+pub enum PauseChange {
+    Complete,
+    Pending,
+}
+
+pub fn set_paused(paused: bool) -> Result<PauseChange, String> {
+    if !paused {
         clear_pending_queues();
     }
-    Ok(())
+    if DRIVER.with_borrow(Option::is_none) {
+        change_hooks(paused)?;
+        return Ok(PauseChange::Complete);
+    }
+    // A rendezvous either delivers the result here or returns it to the worker
+    // when we leave. A late completion is then ordered before new hook events.
+    let (send, receive) = mpsc::sync_channel(0);
+    queue_hook(move || {
+        if let Err(mpsc::SendError(result)) = send.send(change_hooks(paused)) {
+            post(PAUSE_DONE, paused as usize, result.is_ok() as isize);
+        }
+    })?;
+    match receive.recv_timeout(Duration::from_millis(100)) {
+        Ok(result) => result.map(|()| PauseChange::Complete),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(PauseChange::Pending),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Input thread stopped".into()),
+    }
 }
 #[cfg(test)]
 static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1526,8 +1530,6 @@ impl Hooks {
                         alt_held,
                     })
                 });
-                // The worker starts from Input::default(), which is not paused.
-                PAUSED.store(false, Ordering::Release);
                 // SAFETY: both hooks are installed, pumped and removed on this worker.
                 unsafe {
                     let hook = SetWindowsHookExW(
@@ -1638,7 +1640,6 @@ impl Hooks {
                         }
                         *input = Input::default();
                     });
-                    PAUSED.store(false, Ordering::Release);
                 }
             });
         let worker = match worker {
@@ -2137,7 +2138,8 @@ pub(super) mod tests {
             })
         })
         .unwrap();
-        set_paused(true).unwrap();
+        assert!(matches!(set_paused(true).unwrap(), PauseChange::Complete));
+        clear_pending_queues();
         assert!(
             on_hook(|| INPUT.with_borrow_mut(|input| input.paused
                 && input.mouse.is_null()
@@ -2148,7 +2150,7 @@ pub(super) mod tests {
             .unwrap()
         );
         assert!(next_event().is_none());
-        set_paused(false).unwrap();
+        assert!(matches!(set_paused(false).unwrap(), PauseChange::Complete));
         assert!(
             on_hook(|| INPUT.with_borrow(|input| !input.paused
                 && !input.mouse.is_null()

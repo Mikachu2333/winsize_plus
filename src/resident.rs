@@ -43,6 +43,7 @@ struct App {
     marker: crate::target_marker::TargetMarker,
     topmost: crate::topmost_marker::Markers,
     paused: bool,
+    pause_pending: bool,
     cast: crate::cast::Visuals,
     mousecast: bool,
     keycast: bool,
@@ -373,29 +374,46 @@ impl App {
             ))
         }
     }
+    fn finish_pause(&mut self, paused: bool) -> Result<(), String> {
+        self.pause_pending = false;
+        self.paused = paused;
+        if paused {
+            input::clear_pending_queues();
+        }
+        self.drag = None;
+        self.cast.clear();
+        self.close_preview()?;
+        self.overlay.guides(0, &self.cfg)?;
+        self.clear();
+        self.notice(if paused {
+            self.cfg.tr("Paused", "已暂停")
+        } else {
+            self.cfg.tr("Capture started", "开始捕获")
+        })
+    }
     fn act(&mut self, action: &str) -> Result<(), String> {
         match action {
             "pause" => {
+                if self.pause_pending {
+                    return Ok(());
+                }
                 self.operations.cancel();
                 self.close_prompt_without_focus();
                 let paused = !self.paused;
-                if let Err(error) = input::set_paused(paused) {
-                    // A timed-out request can still have run on the hook thread; adopt the
-                    // worker's published state so event filtering and hooks stay aligned.
-                    self.paused = input::paused();
-                    return Err(error);
+                match input::set_paused(paused)? {
+                    input::PauseChange::Complete => self.finish_pause(paused),
+                    input::PauseChange::Pending => {
+                        self.pause_pending = true;
+                        self.drag = None;
+                        self.cast.clear();
+                        self.close_preview()?;
+                        self.notice(if paused {
+                            self.cfg.tr("Pausing…", "正在暂停…")
+                        } else {
+                            self.cfg.tr("Resuming…", "正在恢复…")
+                        })
+                    }
                 }
-                self.paused = paused;
-                self.drag = None;
-                self.cast.clear();
-                self.close_preview()?;
-                self.overlay.guides(0, &self.cfg)?;
-                self.clear();
-                self.notice(if paused {
-                    self.cfg.tr("Paused", "已暂停")
-                } else {
-                    self.cfg.tr("Capture started", "开始捕获")
-                })
             }
             "mousecast" | "keycast" => {
                 let mouse = if action == "mousecast" {
@@ -656,13 +674,21 @@ impl App {
         if selection_action && self.expired_selection {
             return Ok(());
         }
-        if self.paused
+        if (self.paused || self.pause_pending)
             && (input::ARMED..=input::REGION_WHEEL).contains(&msg.message)
             && msg.message != input::DISPLAY_CHANGED
         {
             return Ok(());
         }
         match msg.message {
+            input::PAUSE_DONE if self.pause_pending => {
+                if msg.lParam != 0 {
+                    self.finish_pause(msg.wParam != 0)
+                } else {
+                    self.pause_pending = false;
+                    self.notice(self.cfg.tr("Capture change failed", "切换捕获状态失败"))
+                }
+            }
             input::COMMAND_SUBMIT => self.submit_prompt(),
             input::COMMAND_CANCEL => {
                 if msg.lParam & 1 != 0 {
@@ -747,7 +773,8 @@ impl App {
                 let cfg = &self.cfg;
                 let mouse = self.mousecast;
                 let keys = self.keycast;
-                if let Some(action) = self.tray.menu(cfg, self.paused, msg.wParam, msg.lParam, || {
+                let state = (!self.pause_pending).then_some(self.paused);
+                if let Some(action) = self.tray.menu(cfg, state, msg.wParam, msg.lParam, || {
                     // TrackPopupMenu owns the message loop until the menu closes.
                     if hide.is_some_and(|when| Instant::now() >= when) {
                         *hide = None;
@@ -1103,6 +1130,7 @@ pub fn run(
             topmost: crate::topmost_marker::Markers::new(&cfg)
                 .map_err(|e| format!("Topmost markers / 初始化置顶标记: {e}"))?,
             paused: false,
+            pause_pending: false,
             cast: crate::cast::Visuals::new(),
             mousecast: cfg.mousecast.enabled,
             keycast: cfg.keycast.enabled,
@@ -1293,6 +1321,7 @@ mod tests {
             marker: crate::target_marker::TargetMarker::default(),
             topmost: crate::topmost_marker::Markers::default(),
             paused: false,
+            pause_pending: false,
             cast: crate::cast::Visuals::new(),
             mousecast: false,
             keycast: false,
@@ -1322,6 +1351,32 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "delays the test hook worker while toggling capture"]
+    fn late_pause_and_resume_complete_once() {
+        let _hooks = input::Hooks::escape_only().unwrap();
+        let mut app = test_app();
+        app.cfg.zh = true;
+        for (paused, text) in [(true, "已暂停"), (false, "开始捕获")] {
+            let resume = input::tests::pause_worker();
+            app.act("pause").unwrap();
+            assert!(app.pause_pending);
+            assert_ne!(app.paused, paused);
+            app.act("pause").unwrap();
+            resume.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.pause_pending {
+                assert!(Instant::now() < deadline);
+                if let Some(event) = input::next_event() {
+                    app.handle_event(event).unwrap();
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(app.paused, paused);
+            assert_eq!(app.overlay.tip_text(), text);
+        }
+    }
     #[test]
     #[ignore = "opens temporary overlays to verify pause notices and pending-action cancellation"]
     fn pause_hides_marker_and_cancels_actions_until_resumed() {
@@ -1778,6 +1833,7 @@ mod tests {
             marker: crate::target_marker::TargetMarker::default(),
             topmost: crate::topmost_marker::Markers::default(),
             paused: false,
+            pause_pending: false,
             cast: crate::cast::Visuals::new(),
             mousecast: false,
             keycast: false,
@@ -1871,6 +1927,7 @@ mod tests {
             marker: crate::target_marker::TargetMarker::default(),
             topmost: crate::topmost_marker::Markers::default(),
             paused: false,
+            pause_pending: false,
             cast: crate::cast::Visuals::new(),
             mousecast: false,
             keycast: false,
