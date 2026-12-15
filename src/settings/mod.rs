@@ -1330,7 +1330,11 @@ impl Editor {
     ) -> Result<HWND, String> {
         let is_edit = class == "EDIT";
         let is_combo = class == "COMBOBOX";
-        let is_check = class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_AUTOCHECKBOX as u32;
+        let is_check = class == "BUTTON"
+            && matches!(
+                (style & BS_TYPEMASK as u32) as i32,
+                BS_AUTOCHECKBOX | BS_AUTORADIOBUTTON
+            );
         let class = wide(class);
         let style = if is_edit && id != SEARCH_EDIT {
             // Single-line fields stay one line tall. Without ES_AUTOHSCROLL a long
@@ -4186,7 +4190,12 @@ unsafe extern "system" fn control_proc(
             let cue = GetPropW(hwnd, w!("SearchCue")) as usize;
             if check || (cue != 0 && GetWindowTextLengthW(hwnd) == 0) {
                 let result = DefSubclassProc(hwnd, message, wp, lp);
+                let hidden = !check && message == WM_PAINT && GetFocus() == hwnd
+                    && HideCaret(hwnd) != 0;
                 paint::dark_caption(hwnd, wp as HDC, check, cue == 2);
+                if hidden {
+                    ShowCaret(hwnd);
+                }
                 return result;
             }
         }
@@ -5467,6 +5476,7 @@ mod tests {
         assert_eq!(editor.rows[target].c(0), edit);
         editor.reveal_row(first).unwrap();
         assert_eq!(send(editor.rows[first].c(5), BM_GETCHECK, 0, 0), 1);
+        assert!(!unsafe { GetPropW(editor.rows[first].c(5), w!("SettingsCheck")) }.is_null());
         let name = editor.rows[first].c(3);
         send(name, EM_REPLACESEL, 1, wide("new").as_ptr() as isize);
         let pending_name = caption(name);
