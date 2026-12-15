@@ -134,6 +134,24 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
             rect.left += scale(6);
             rect.right -= scale(6);
             rect.top += scale(4);
+            if !GetPropW(draw.hwndItem, w!("StatusError")).is_null() {
+                let icon = LoadIconW(std::ptr::null_mut(), IDI_WARNING);
+                if !icon.is_null() {
+                    let side = scale(16).min(rect.bottom - rect.top);
+                    DrawIconEx(
+                        dc,
+                        rect.left,
+                        rect.top,
+                        icon,
+                        side,
+                        side,
+                        0,
+                        std::ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                    rect.left += scale(20);
+                }
+            }
             let label = text(draw.hwndItem);
             DrawTextW(
                 dc,

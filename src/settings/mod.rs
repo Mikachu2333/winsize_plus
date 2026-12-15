@@ -1169,8 +1169,13 @@ impl Editor {
         }
         self.save_error.set(error);
         self.last_error.replace(error.then(|| text.to_owned()));
-        set_text(self.status, text);
         unsafe {
+            if error {
+                SetPropW(self.status, w!("StatusError"), 1usize as HANDLE);
+            } else {
+                RemovePropW(self.status, w!("StatusError"));
+            }
+            set_text(self.status, text);
             InvalidateRect(self.status, null(), 0);
         }
         self.status_until.set(Some(
@@ -1268,10 +1273,11 @@ impl Editor {
             }
             return;
         }
-        let width = (text_width(&text, &self.font) + self.s(12))
+        let padding = self.s(12) + if self.save_error.get() { self.s(20) } else { 0 };
+        let width = (text_width(&text, &self.font) + padding)
             .min(client.right - self.s(32))
             .max(1);
-        let height = measured(&text, &self.font, (width - self.s(12)).max(1)).min(
+        let height = measured(&text, &self.font, (width - padding).max(1)).min(
             if self.save_error.get() {
                 (client.bottom / 3).max(self.font.height() * 2)
             } else {
@@ -4220,6 +4226,7 @@ unsafe extern "system" fn control_proc(
                     w!("ComboEdit"),
                     w!("SettingsCombo"),
                     w!("SettingsCheck"),
+                    w!("StatusError"),
                     w!("SearchCue"),
                     w!("RequestedHeight"),
                     w!("SelectedTab"),
@@ -6103,6 +6110,7 @@ mod tests {
         editor.status("Saved");
         assert_eq!(caption(editor.status), "Save failed: full detailed error");
         let error_until = editor.status_until.get().unwrap();
+        assert!(!unsafe { GetPropW(editor.status, w!("StatusError")) }.is_null());
         assert!(error_until > Instant::now() + Duration::from_secs(9));
         editor.error("Save failed: full detailed error");
         assert_eq!(editor.status_until.get(), Some(error_until));
@@ -6137,6 +6145,7 @@ mod tests {
         );
         editor.show_pending_status(latest);
         assert_eq!(caption(editor.status), "Latest save");
+        assert!(unsafe { GetPropW(editor.status, w!("StatusError")) }.is_null());
         assert!(editor.pending_status.borrow().is_none());
         assert!(editor.status_until.get().unwrap() > Instant::now() + Duration::from_secs(2));
         editor.saved_status("Stale success", false);
