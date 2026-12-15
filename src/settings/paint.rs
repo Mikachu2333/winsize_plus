@@ -24,6 +24,54 @@ fn text(hwnd: HWND) -> Vec<u16> {
         text
     }
 }
+// Native themes can use system black for both the check label and edit cue.
+// Leave the actual checkbox glyph, caret, keyboard behavior and accessibility native.
+pub fn dark_caption(hwnd: HWND, print_dc: HDC, check: bool, zh: bool) {
+    use super::theme;
+    unsafe {
+        let dc = if print_dc.is_null() { GetDC(hwnd) } else { print_dc };
+        if dc.is_null() {
+            return;
+        }
+        let saved = SaveDC(dc);
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect);
+        SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
+        SetBkMode(dc, TRANSPARENT as i32);
+        let color = if check && IsWindowEnabled(hwnd) != 0 {
+            theme::text()
+        } else {
+            theme::hint()
+        };
+        SetTextColor(dc, color);
+        if check {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            rect.left += (15 * dpi + 48) / 96;
+            FillRect(dc, &rect, theme::surface());
+            rect.left += (5 * dpi + 48) / 96;
+            let label = text(hwnd);
+            let flags = DT_WORDBREAK | DT_NOPREFIX;
+            let mut size = rect;
+            DrawTextW(dc, label.as_ptr(), -1, &mut size, flags | DT_CALCRECT);
+            rect.top = ((rect.bottom - size.bottom) / 2).max(0);
+            DrawTextW(dc, label.as_ptr(), -1, &mut rect, flags);
+            if GetFocus() == hwnd {
+                rect.right = (size.right + 2).min(rect.right);
+                DrawFocusRect(dc, &rect);
+            }
+        } else {
+            FillRect(dc, &rect, theme::control());
+            let cue = if zh { w!("搜索设置…") } else { w!("Search settings…") };
+            rect.left += 2;
+            DrawTextW(dc, cue, -1, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        RestoreDC(dc, saved);
+        if print_dc.is_null() {
+            ReleaseDC(hwnd, dc);
+        }
+    }
+}
+
 pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
     unsafe {
         let dc = draw.hDC;

@@ -84,7 +84,7 @@ fn center_edit(combo: HWND) {
         }
     }
 }
-fn paint_edit_padding(combo: HWND) {
+fn paint_edit_padding(combo: HWND, print_dc: HDC) {
     // SAFETY: all handles are borrowed from this combo for synchronous painting;
     // the DC is released and its clipping state restored before returning.
     unsafe {
@@ -103,15 +103,39 @@ fn paint_edit_padding(combo: HWND) {
             (&mut edit as *mut RECT).cast(),
             2,
         );
-        let dc = GetDC(combo);
+        let dc = if print_dc.is_null() { GetDC(combo) } else { print_dc };
         if dc.is_null() {
             return;
         }
         let saved = SaveDC(dc);
         ExcludeClipRect(dc, edit.left, edit.top, edit.right, edit.bottom);
-        FillRect(dc, &info.rcItem, crate::settings::theme::control());
+        if super::theme::dark() && !super::theme::contrast() {
+            let mut rect = RECT::default();
+            GetClientRect(combo, &mut rect);
+            FillRect(dc, &rect, super::theme::control());
+            let focused = GetFocus() == info.hwndItem;
+            let edge = if focused {
+                GetSysColorBrush(COLOR_HIGHLIGHT)
+            } else {
+                super::theme::edge()
+            };
+            FrameRect(dc, &rect, edge);
+            let button = info.rcButton;
+            let x = (button.left + button.right) / 2;
+            let y = (button.top + button.bottom) / 2;
+            let size = ((button.right - button.left) / 4).max(2);
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, super::theme::hint());
+            MoveToEx(dc, x - size, y - size / 2, std::ptr::null_mut());
+            LineTo(dc, x, y + size / 2);
+            LineTo(dc, x + size + 1, y - size / 2 - 1);
+        } else {
+            FillRect(dc, &info.rcItem, super::theme::control());
+        }
         RestoreDC(dc, saved);
-        ReleaseDC(combo, dc);
+        if print_dc.is_null() {
+            ReleaseDC(combo, dc);
+        }
     }
 }
 fn matching(options: &[String], query: &str) -> Vec<usize> {
@@ -418,11 +442,11 @@ unsafe extern "system" fn combo_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_PAINT {
+        if matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             // Native painting assumes the edit fills rcItem. Centering it leaves
             // padding that the combo does not erase when moved or uncovered.
-            paint_edit_padding(hwnd);
+            paint_edit_padding(hwnd, wp as HDC);
             return result;
         }
         if matches!(
@@ -474,6 +498,9 @@ unsafe extern "system" fn edit_proc(
             if selection as u16 != (selection >> 16) as u16 {
                 send(hwnd, EM_SETSEL, 0, 0);
             }
+        }
+        if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) && super::theme::dark() {
+            InvalidateRect(combo, std::ptr::null(), 0);
         }
         if msg == WM_KILLFOCUS {
             let result = DefSubclassProc(hwnd, msg, wp, lp);

@@ -706,6 +706,11 @@ impl Editor {
             wide(self.cfg.tr("Search settings…", "搜索设置…")).as_ptr() as isize,
         );
         unsafe {
+            SetPropW(
+                self.search.edit,
+                w!("SearchCue"),
+                (1 + usize::from(self.cfg.zh)) as HANDLE,
+            );
             EnableWindow(
                 self.search.clear,
                 i32::from(!caption(self.search.edit).is_empty()),
@@ -1285,6 +1290,7 @@ impl Editor {
     ) -> Result<HWND, String> {
         let is_edit = class == "EDIT";
         let is_combo = class == "COMBOBOX";
+        let is_check = class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_AUTOCHECKBOX as u32;
         let class = wide(class);
         let style = if is_edit && id != SEARCH_EDIT {
             // Single-line fields stay one line tall. Without ES_AUTOHSCROLL a long
@@ -1320,6 +1326,11 @@ impl Editor {
             return Err(err());
         }
         let control = Window(hwnd);
+        if is_check {
+            unsafe {
+                desktop::check(SetPropW(hwnd, w!("SettingsCheck"), 1usize as HANDLE))?;
+            }
+        }
         crate::settings::theme::apply(hwnd);
         send(hwnd, WM_SETFONT, self.font.0 as usize, 0);
         unsafe {
@@ -4131,6 +4142,15 @@ unsafe extern "system" fn control_proc(
             };
             SetPropW(hwnd, key, (GetPropW(hwnd, key) as usize + 1) as HANDLE);
         }
+        if matches!(message, WM_PAINT | WM_PRINTCLIENT) && theme::dark() && !theme::contrast() {
+            let check = !GetPropW(hwnd, w!("SettingsCheck")).is_null();
+            let cue = GetPropW(hwnd, w!("SearchCue")) as usize;
+            if check || (cue != 0 && GetWindowTextLengthW(hwnd) == 0) {
+                let result = DefSubclassProc(hwnd, message, wp, lp);
+                paint::dark_caption(hwnd, wp as HDC, check, cue == 2);
+                return result;
+            }
+        }
         let combo = GetPropW(hwnd, w!("OwnerCombo"));
         if message == WM_WINDOWPOSCHANGING
             && lp != 0
@@ -4151,6 +4171,8 @@ unsafe extern "system" fn control_proc(
                     w!("OwnerCombo"),
                     w!("ComboEdit"),
                     w!("SettingsCombo"),
+                    w!("SettingsCheck"),
+                    w!("SearchCue"),
                     w!("RequestedHeight"),
                     w!("SelectedTab"),
                     w!("Separator"),
@@ -7264,6 +7286,18 @@ mod tests {
                         (0, root_rect.bottom)
                     );
                     snapshot(root, &screenshots.join(format!("{name}.bmp")));
+                    if mode == 2 {
+                        let check = GetDlgItem(pane, BASE + 3 * STRIDE);
+                        assert!(!GetPropW(check, w!("SettingsCheck")).is_null());
+                        let mut label = RECT::default();
+                        GetClientRect(check, &mut label);
+                        label.left = (24 * GetDpiForWindow(check) / 96) as i32;
+                        let pixels = painted_pixels(check, label);
+                        let bright = pixels.iter().filter(|&&p| {
+                            [0, 8, 16].iter().all(|shift| (p >> shift) & 255 > 150)
+                        }).count();
+                        assert!(bright > 20, "dark checkbox label is unreadable");
+                    }
                 }
                 send(root, TEST_THEME, 0, 0);
                 PostMessageW(root, WM_CLOSE, 0, 0);
