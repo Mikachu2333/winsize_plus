@@ -331,6 +331,9 @@ fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
         {
             return wp as isize;
         }
+        if msg == LB_SETITEMHEIGHT && SendMessageW(hwnd, LB_GETITEMHEIGHT, wp, 0) == lp {
+            return 0;
+        }
         SendMessageW(hwnd, msg, wp, lp)
     }
 }
@@ -430,7 +433,18 @@ fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
             } else {
                 old.bottom - old.top == height.max(1)
             };
-            if (old.left, old.top, old.right - old.left) == (x, y, width.max(1)) && same_height {
+            if old.right - old.left == width.max(1) && same_height {
+                if (old.left, old.top) != (x, y) {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                }
                 return;
             }
             if combo {
@@ -699,18 +713,17 @@ impl Editor {
             clear.max(1),
             h,
         );
-        send(
-            self.search.edit,
-            EM_SETCUEBANNER,
-            1,
-            wide(self.cfg.tr("Search settings…", "搜索设置…")).as_ptr() as isize,
-        );
         unsafe {
-            SetPropW(
-                self.search.edit,
-                w!("SearchCue"),
-                (1 + usize::from(self.cfg.zh)) as HANDLE,
-            );
+            let cue = (1 + usize::from(self.cfg.zh)) as HANDLE;
+            if GetPropW(self.search.edit, w!("SearchCue")) != cue {
+                SetPropW(self.search.edit, w!("SearchCue"), cue);
+                send(
+                    self.search.edit,
+                    EM_SETCUEBANNER,
+                    1,
+                    wide(self.cfg.tr("Search settings…", "搜索设置…")).as_ptr() as isize,
+                );
+            }
             EnableWindow(
                 self.search.clear,
                 i32::from(!caption(self.search.edit).is_empty()),
@@ -1023,7 +1036,8 @@ impl Editor {
         };
         let mut bounds = None;
         for hwnd in controls {
-            if unsafe { IsWindowVisible(hwnd) } == 0 {
+            // WM_SETREDRAW temporarily hides the pane during a scroll.
+            if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE == 0 {
                 continue;
             }
             let mut rect = RECT::default();
@@ -1141,6 +1155,9 @@ impl Editor {
         self.save_error.set(error);
         self.last_error.replace(error.then(|| text.to_owned()));
         set_text(self.status, text);
+        unsafe {
+            InvalidateRect(self.status, null(), 0);
+        }
         self.status_until.set(Some(
             Instant::now()
                 + if error {
@@ -1247,6 +1264,14 @@ impl Editor {
             },
         ) + self.s(8);
         unsafe {
+            if previous.left == 0
+                && previous.right == width
+                && previous.top == client.bottom - height
+                && previous.bottom == client.bottom
+                && GetWindowLongW(self.status, GWL_STYLE) as u32 & WS_VISIBLE != 0
+            {
+                return;
+            }
             // Move and reshape without copying pixels painted under the previous clip.
             // Repaint both footprints afterwards, including the panes visible in the corners.
             SetWindowPos(
@@ -1647,6 +1672,7 @@ impl Editor {
                     "",
                     LBS_NOTIFY as u32
                         | LBS_OWNERDRAWFIXED as u32
+                        | LBS_NOINTEGRALHEIGHT as u32
                         | LBS_HASSTRINGS as u32
                         | WS_BORDER
                         | WS_VSCROLL
@@ -1861,7 +1887,17 @@ impl Editor {
             }
             return Ok(());
         }
-        self.layout()
+        self.layout()?;
+        // Finish the damaged areas before the next interactive resize frame.
+        unsafe {
+            RedrawWindow(
+                self.window.0,
+                null(),
+                null_mut(),
+                RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+        Ok(())
     }
     fn layout(&mut self) -> Result<(), String> {
         #[cfg(test)]
@@ -2286,16 +2322,6 @@ impl Editor {
         }
         self.position_visible_rows();
         self.update_search_highlight();
-        // Complete this resize before Windows draws the next drag frame. This also
-        // erases newly exposed text and the background behind rounded status corners.
-        unsafe {
-            RedrawWindow(
-                self.window.0,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
-        }
         Ok(())
     }
     fn sidebar_width(&self, total: i32) -> i32 {
@@ -6973,7 +6999,6 @@ mod tests {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
-        let layouts = unsafe { GetPropW(root, w!("LayoutCount")) } as usize;
         let counts = || {
             controls
                 .iter()
@@ -6986,6 +7011,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = counts();
+        with_editor(|editor| editor.layout());
+        crate::test_support::pump();
+        assert_eq!(counts(), before, "unchanged layout repainted controls");
+        let layouts = unsafe { GetPropW(root, w!("LayoutCount")) } as usize;
         let mut rect = RECT::default();
         unsafe {
             GetWindowRect(root, &mut rect);
