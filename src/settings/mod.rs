@@ -1475,7 +1475,14 @@ impl Editor {
         ) {
             self.control(&mut row, index, 1, "STATIC", &label, SS_LEFT)?;
         }
-        self.control(&mut row, index, 2, "STATIC", &hint, SS_LEFT)?;
+        let repeated = matches!(kind, Kind::Mapping)
+            && self.rows.get(index.wrapping_sub(1)).is_some_and(|previous| {
+                previous.field.section == row.field.section && previous.field.hint == hint
+            });
+        if !hint.is_empty() && !repeated {
+            self.control(&mut row, index, 2, "STATIC", &hint, SS_LEFT)?;
+            send(row.c(2), WM_SETFONT, self.hint_font.0 as usize, 0);
+        }
         if !matches!(
             kind,
             Kind::Note | Kind::Preview | Kind::Add | Kind::OpenConfig
@@ -1483,7 +1490,6 @@ impl Editor {
             self.control(&mut row, index, 12, "STATIC", "", SS_LEFT)?;
             send(row.c(12), WM_SETFONT, self.hint_font.0 as usize, 0);
         }
-        send(row.c(2), WM_SETFONT, self.hint_font.0 as usize, 0);
         match kind {
             Kind::Bool | Kind::Preview => {
                 self.control(
@@ -1551,6 +1557,11 @@ impl Editor {
                     row.field.key.clone()
                 };
                 self.control(&mut row, index, 3, "EDIT", &key, WS_BORDER | WS_TABSTOP)?;
+                if !hint.is_empty() {
+                    unsafe {
+                        desktop::check(SetPropW(row.c(3), w!("MappingHint"), 1usize as HANDLE))?;
+                    }
+                }
                 let related_label = if row.field.section == "presets" {
                     self.cfg.tr("Find shortcuts", "查看快捷键")
                 } else {
@@ -1997,7 +2008,7 @@ impl Editor {
                 place(row.c(11), padding, y - self.scroll[1], width, 1);
                 y += self.s(14);
             }
-            let hint = if row.field.hint.is_empty() {
+            let hint = if row.c(2).is_null() {
                 0
             } else {
                 measured(&row.field.hint, &self.hint_font, width)
@@ -2494,6 +2505,7 @@ impl Editor {
         if before == self.scroll[pane] {
             return Ok(());
         }
+        self.tooltip.hide();
         if pane == 1 && self.cfg.presets.len() > 64 && self.tab == 2 {
             let _redraw = RedrawGuard::new(self.panes[1]);
             if self.materialize_visible()? {
@@ -3829,6 +3841,12 @@ impl Editor {
             self.tooltip.hide();
             return;
         };
+        if row.c(3) == control && matches!(row.field.kind, Kind::Mapping) {
+            if let Ok(point) = desktop::cursor() {
+                self.tooltip.hover(Some(row.field.hint.clone()), point);
+            }
+            return;
+        }
         let selected = if item < 0 && send(control, CB_GETDROPPEDSTATE, 0, 0) != 0 {
             let mut info = COMBOBOXINFO {
                 cbSize: size_of::<COMBOBOXINFO>() as u32,
@@ -4221,6 +4239,7 @@ unsafe extern "system" fn control_proc(
                 hwnd,
                 &[
                     w!("ShortcutCapture"),
+                    w!("MappingHint"),
                     w!("ShortcutZh"),
                     w!("OwnerCombo"),
                     w!("ComboEdit"),
@@ -4505,7 +4524,11 @@ unsafe extern "system" fn control_proc(
                     target = parent;
                 }
             }
-            if class.eq_ignore_ascii_case("combobox") || !combo.is_null() || target != hwnd {
+            if class.eq_ignore_ascii_case("combobox")
+                || !combo.is_null()
+                || target != hwnd
+                || !GetPropW(hwnd, w!("MappingHint")).is_null()
+            {
                 let item = if combo.is_null() {
                     -1
                 } else {
@@ -6533,6 +6556,13 @@ mod tests {
                     .filter(|r| matches!(r.field.kind, Kind::Mapping))
                 {
                     let name = geometry(row.c(3));
+                    if matches!(row.field.section.as_str(), "keys" | "commands") {
+                        let first = editor.rows.iter().find(|other| {
+                            other.field.section == row.field.section
+                        }).unwrap();
+                        assert_eq!(!row.c(2).is_null(), std::ptr::eq(first, row));
+                        assert!(!unsafe { GetPropW(row.c(3), w!("MappingHint")) }.is_null());
+                    }
                     let value = geometry(row.c(0));
                     let delete = geometry(row.c(4));
                     assert_eq!(name.top, value.top);
