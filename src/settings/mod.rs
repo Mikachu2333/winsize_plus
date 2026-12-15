@@ -284,6 +284,7 @@ struct Editor {
     pending: Option<Instant>,
     dirty: BTreeSet<usize>,
     disk_check: Instant,
+    disk_verified: Instant,
     disk_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     overlay: Overlay,
     preview: Preview,
@@ -3677,24 +3678,19 @@ impl Editor {
             let stamp = std::fs::metadata(&self.path)
                 .ok()
                 .map(|meta| (meta.len(), meta.modified().ok()));
-            let mut disk = None;
-            if stamp.is_none() || stamp != self.disk_stamp {
-                match config::read_settings(&self.path) {
-                    Ok(text) => {
-                        self.disk_stamp = stamp;
-                        disk = Some(text);
-                    }
-                    // A busy or briefly locked file is retried on the next tick instead of
-                    // replacing the current status with a transient error.
-                    Err(error) if transient_config_error(&error) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if let Some(disk) = disk
-                && disk != self.original
+            // Editors can preserve both file length and modification time.
+            if stamp.is_some()
+                && stamp == self.disk_stamp
+                && now.duration_since(self.disk_verified) < Duration::from_secs(10)
             {
-                let loaded = config::load_snapshot(&self.path, None)?;
-                self.original = loaded.text;
+                return Ok(());
+            }
+            let loaded = match config::reload_settings(&self.path, &self.original) {
+                Ok(loaded) => loaded,
+                Err(error) if transient_config_error(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if let Some(loaded) = loaded {
                 self.search.stale = true;
                 self.doc = loaded.document;
                 self.apply_config(loaded.config)?;
@@ -3725,7 +3721,10 @@ impl Editor {
                     self.update_values();
                     self.render()?;
                 }
+                self.original = loaded.text;
             }
+            self.disk_stamp = stamp;
+            self.disk_verified = now;
         }
         Ok(())
     }
@@ -5190,6 +5189,7 @@ pub fn run(path: &Path) -> Result<(), String> {
             pending: None,
             dirty: BTreeSet::new(),
             disk_check: Instant::now(),
+            disk_verified: Instant::now(),
             disk_stamp: None,
             overlay: Overlay::new()?,
             preview: Preview::new()?,
@@ -5808,6 +5808,7 @@ mod tests {
             pending: None,
             dirty: BTreeSet::new(),
             disk_check: Instant::now(),
+            disk_verified: Instant::now(),
             disk_stamp: None,
             overlay: Overlay::new().unwrap(),
             preview: Preview::new().unwrap(),
@@ -5855,6 +5856,36 @@ mod tests {
         unsafe {
             KillTimer(editor.window.0, 1);
         }
+    }
+    #[test]
+    #[ignore = "uses hidden settings controls and an isolated configuration"]
+    fn same_stamp_external_edit_is_reloaded_after_a_busy_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _hooks = input::Hooks::escape_only().unwrap();
+        let mut editor = test_editor(0, "settings-poll-test");
+        let poll = |editor: &mut Editor| {
+            editor.disk_check = Instant::now() - Duration::from_secs(2);
+            editor.tick().unwrap();
+        };
+        poll(&mut editor);
+        let stamp = editor.disk_stamp.unwrap();
+        let changed = editor.original.replacen("fps = 30", "fps = 45", 1);
+        std::fs::write(&editor.path, &changed).unwrap();
+        let writer = std::fs::File::options()
+            .write(true)
+            .share_mode(0)
+            .open(&editor.path)
+            .unwrap();
+        writer.set_modified(stamp.1.unwrap()).unwrap();
+        editor.disk_verified -= Duration::from_secs(11);
+        poll(&mut editor);
+        assert_eq!(editor.cfg.fps, 30.0);
+        drop(writer);
+        let meta = std::fs::metadata(&editor.path).unwrap();
+        assert_eq!((meta.len(), meta.modified().ok()), stamp);
+        poll(&mut editor);
+        assert_eq!(editor.cfg.fps, 45.0);
+        assert_eq!(editor.original, std::fs::read_to_string(&editor.path).unwrap());
     }
     #[test]
     fn minimum_window_fits_small_high_dpi_work_areas() {

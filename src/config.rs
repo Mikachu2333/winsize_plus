@@ -1818,10 +1818,22 @@ fn preserve_concurrent_edit(backup: &Path, expected: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn read_settings(path: &Path) -> Result<String, String> {
     crate::config_access::run(|| {
         let _lock = lock()?;
         decode(&fs::read(path).map_err(|err| crate::config_access::error(path, &err.to_string()))?)
+    })?
+}
+pub fn reload_settings(path: &Path, original: &str) -> Result<Option<Loaded>, String> {
+    crate::config_access::run(|| {
+        let _lock = lock()?;
+        let bytes = fs::read(path).map_err(|e| crate::config_access::error(path, &e.to_string()))?;
+        let text = decode(&bytes)?;
+        if text == original {
+            return Ok(None);
+        }
+        apply_snapshot(path, bytes, text, false, None).map(Some)
     })?
 }
 pub fn requested_elevation(path: &Path) -> Result<bool, String> {
