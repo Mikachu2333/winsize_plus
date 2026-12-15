@@ -376,14 +376,15 @@ impl Preview {
                 .map_or(region.rect, |r| r.rect);
             self.toggle(region.name, rect, cfg)?;
         }
-        if !self.painting {
-            self.hide_layers();
-            return Ok(());
-        }
         let index = selected.and_then(|name| self.regions.iter().position(|r| r.name == name));
         if let Some((x, y)) = self.pointer {
             self.candidates = overlapping(&self.regions, POINT { x, y });
             self.cycled = cycled.and_then(|name| self.regions.iter().position(|r| r.name == name));
+        }
+        if !self.painting {
+            self.selected = index;
+            self.hide_layers();
+            return Ok(());
         }
         self.highlight(index, cfg)
     }
@@ -782,7 +783,10 @@ mod tests {
             preview.toggle(name, rect, &cfg).unwrap();
             assert_eq!(preview.visible(), mode != "off");
             assert_eq!(preview.selection_rect(), Some(rect));
+            let position = preview.candidate_position();
             preview.restyle(&cfg).unwrap();
+            assert_eq!(preview.hovered_name(), Some("center"));
+            assert_eq!(preview.candidate_position(), position);
             assert_eq!(preview.hit(point, &cfg).unwrap().unwrap().0, "center");
             preview.cycle(point, -120, &cfg).unwrap();
             assert_eq!(preview.hovered_name(), Some("5/9"));
