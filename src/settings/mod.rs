@@ -213,17 +213,6 @@ impl Drop for RedrawGuard {
         }
     }
 }
-fn destroy_rows(rows: Vec<Row>) {
-    for row in rows {
-        for hwnd in row.controls {
-            if !hwnd.is_null() {
-                unsafe {
-                    DestroyWindow(hwnd);
-                }
-            }
-        }
-    }
-}
 struct Row {
     field: Field,
     controls: [HWND; 16],
@@ -234,19 +223,47 @@ struct Row {
     shown: Cell<u16>,
 }
 impl Row {
+    fn placeholder(field: Field) -> Self {
+        Self {
+            field,
+            controls: [null_mut(); 16],
+            options: Vec::new(),
+            range: Cell::new((0, 0)),
+            positioned_scroll: Cell::new(0),
+            culled: Cell::new(false),
+            shown: Cell::new(0),
+        }
+    }
     fn c(&self, slot: usize) -> HWND {
         self.controls[slot]
     }
-}
-impl Drop for Row {
-    fn drop(&mut self) {
-        for hwnd in self.controls {
+    fn has_pending_input(&self, doc: &DocumentMut) -> bool {
+        // The pane posts EN_CHANGE, so a scroll can run before the editor marks a row dirty.
+        let changed = |slot, saved: Option<&str>| {
+            send(self.c(slot), EM_GETMODIFY, 0, 0) != 0
+                && Some(caption(self.c(slot)).as_str()) != saved
+        };
+        changed(3, Some(&self.field.key))
+            || changed(
+                0,
+                doc.get("presets")
+                    .and_then(|table| table.get(&self.field.key))
+                    .and_then(Item::as_str),
+            )
+    }
+    fn release_controls(&mut self) {
+        for hwnd in std::mem::take(&mut self.controls) {
             if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
                 unsafe {
                     DestroyWindow(hwnd);
                 }
             }
         }
+    }
+}
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.release_controls();
     }
 }
 struct Editor {
@@ -540,9 +557,7 @@ impl Editor {
         Ok(())
     }
     fn invalidate_pages(&mut self) {
-        for (_, (rows, _)) in self.pages.drain() {
-            destroy_rows(rows);
-        }
+        self.pages.clear();
     }
     /// Hide a cached page and negate its control IDs so it cannot receive notifications.
     fn hide_cached_rows(rows: &[Row]) {
@@ -1416,21 +1431,14 @@ impl Editor {
         )?;
         Ok(())
     }
-    fn create_row(&self, index: usize, field: Field) -> Result<Row, String> {
-        let mut row = Row {
-            field,
-            controls: [null_mut(); 16],
-            options: Vec::new(),
-            range: Cell::new((0, 0)),
-            positioned_scroll: Cell::new(0),
-            culled: Cell::new(false),
-            shown: Cell::new(0),
-        };
-        if self
-            .rows
+    fn starts_group(&self, index: usize, field: &Field) -> bool {
+        self.rows
             .get(index.wrapping_sub(1))
-            .is_some_and(|previous| schema::group(&previous.field) != schema::group(&row.field))
-        {
+            .is_some_and(|previous| schema::group(&previous.field) != schema::group(field))
+    }
+    fn create_row(&self, index: usize, field: Field) -> Result<Row, String> {
+        let mut row = Row::placeholder(field);
+        if self.starts_group(index, &row.field) {
             self.control(&mut row, index, 11, "STATIC", "", SS_OWNERDRAW)?;
             unsafe {
                 SetPropW(row.c(11), w!("Separator"), 1usize as HANDLE);
@@ -1760,9 +1768,7 @@ impl Editor {
                 })
         });
         let _redraw = RedrawGuard::new(self.panes[1]);
-        for (_, (rows, _)) in self.pages.drain() {
-            destroy_rows(rows);
-        }
+        self.invalidate_pages();
         #[cfg(test)]
         unsafe {
             RemovePropW(self.window.0, w!("ReadyTab"));
@@ -1772,15 +1778,7 @@ impl Editor {
         self.preview.hide();
         self.overlay.hide_tip();
         self.overlay.guides(0, &self.cfg)?;
-        for row in self.rows.drain(..) {
-            for hwnd in row.controls {
-                if !hwnd.is_null() {
-                    unsafe {
-                        DestroyWindow(hwnd);
-                    }
-                }
-            }
-        }
+        self.rows.clear();
         for (i, hwnd) in self.tabs.iter().enumerate() {
             set_text(*hwnd, self.cfg.tr(TABS[i].0, TABS[i].1));
             unsafe {
@@ -1829,15 +1827,7 @@ impl Editor {
                 && field.section == "presets"
                 && matches!(field.kind, Kind::Mapping);
             let row = if lazy {
-                Row {
-                    field,
-                    controls: [null_mut(); 16],
-                    options: Vec::new(),
-                    range: Cell::new((0, 0)),
-                    positioned_scroll: Cell::new(0),
-                    culled: Cell::new(false),
-                    shown: Cell::new(0),
-                }
+                Row::placeholder(field)
             } else {
                 self.create_row(index, field)?
             };
@@ -1972,9 +1962,12 @@ impl Editor {
         let name_width = combo_width;
         let expression_width = (combo_width * 2).min(width);
         let mut y = padding;
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             let row_top = y;
             if row.c(0).is_null() && matches!(row.field.kind, Kind::Mapping) {
+                if self.starts_group(index, &row.field) {
+                    y += self.s(2) + self.s(14);
+                }
                 y += measured(&row.field.label, &self.font, width) + gap + h * 2 + gap + self.s(12);
                 row.range.set((row_top, y));
                 continue;
@@ -2369,7 +2362,7 @@ impl Editor {
         }
         Ok(())
     }
-    fn position_visible_rows(&self) {
+    fn position_visible_rows(&mut self) {
         if self.tab != 2 || self.cfg.presets.len() <= 64 {
             return;
         }
@@ -2377,9 +2370,27 @@ impl Editor {
         unsafe {
             GetClientRect(self.panes[1], &mut client);
         }
-        for row in &self.rows {
+        let focus = unsafe { GetFocus() };
+        let start = self.scroll[1];
+        let end = start + client.bottom;
+        for (index, row) in self.rows.iter_mut().enumerate() {
             let (top, bottom) = row.range.get();
-            let visible = bottom >= self.scroll[1] && top <= self.scroll[1] + client.bottom;
+            if row.c(0).is_null() && matches!(row.field.kind, Kind::Mapping) {
+                continue;
+            }
+            // Keep one viewport on either side for short scrolls. Editable rows
+            // remain alive until their values have been committed to the document.
+            if (bottom < start - client.bottom || top > end + client.bottom)
+                && matches!(row.field.kind, Kind::Mapping)
+                && row.field.section == "presets"
+                && !self.dirty.contains(&index)
+                && (focus.is_null() || !row.controls.contains(&focus))
+                && !row.has_pending_input(&self.doc)
+            {
+                row.release_controls();
+                continue;
+            }
+            let visible = bottom >= start && top <= end;
             if !visible {
                 if !row.culled.replace(true) {
                     let mut shown = 0;
@@ -2933,6 +2944,7 @@ impl Editor {
                         set_text(row.c(0), text);
                     }
                 }
+                Kind::Mapping if row.c(0).is_null() => continue,
                 Kind::Mapping => {
                     let key = if row.field.section == "keys" {
                         config::shortcut_name(&row.field.key)
@@ -5429,6 +5441,39 @@ mod tests {
         assert_eq!(editor.scroll[1], moved, "SB_ENDSCROLL must not nudge the page");
         editor.scroll_by(1, SB_TOP as u16, SB_TOP).unwrap();
         assert_eq!(editor.scroll[1], 0);
+        let first = editor
+            .rows
+            .iter()
+            .position(|r| r.field.key == "extra0")
+            .unwrap();
+        editor.selected = Some("extra0".to_owned());
+        let mut peak = 0;
+        for index in (first..target).step_by(7) {
+            editor.reveal_row(index).unwrap();
+            assert!(!editor.rows[index].c(0).is_null());
+            let mut count = 0;
+            unsafe {
+                let mut child = GetWindow(editor.panes[1], GW_CHILD);
+                while !child.is_null() {
+                    count += 1;
+                    child = GetWindow(child, GW_HWNDNEXT);
+                }
+            }
+            peak = peak.max(count);
+            assert!(count < 300, "retained {count} controls at row {index}");
+        }
+        println!("large page peak child windows={peak}");
+        assert!(editor.rows[first].c(0).is_null());
+        assert_eq!(editor.rows[target].c(0), edit);
+        editor.reveal_row(first).unwrap();
+        assert_eq!(send(editor.rows[first].c(5), BM_GETCHECK, 0, 0), 1);
+        let name = editor.rows[first].c(3);
+        send(name, EM_REPLACESEL, 1, wide("new").as_ptr() as isize);
+        let pending_name = caption(name);
+        assert_ne!(pending_name, "extra0");
+        editor.reveal_row(target).unwrap();
+        assert_eq!(caption(editor.rows[first].c(3)), pending_name);
+        set_text(name, "extra0");
         editor.scroll_by(1, u16::MAX, -100000).unwrap();
         editor.reveal_row(target).unwrap();
         assert_eq!(caption(editor.rows[target].c(0)), "10sw|10sh|70sw|70sh");
