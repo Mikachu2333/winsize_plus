@@ -219,7 +219,11 @@ fn snapshot(cfg: &Config) -> Result<Vec<Window>, String> {
                 x: rect.x.saturating_add(rect.width / 2),
                 y: rect.y.saturating_add(rect.height / 2),
             };
-            let work = desktop::screen(point, 0)?.work;
+            // One monitor whose DPI cannot be queried must not abort the whole snapshot;
+            // skip that window like `desktop::displays` skips the monitor.
+            let Ok(work) = desktop::screen(point, 0).map(|display| display.work) else {
+                continue;
+            };
             let movable = IsZoomed(hwnd) == 0
                 && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0
                 && desktop::allowed(hwnd, &cfg.exclusions);
@@ -263,9 +267,22 @@ impl Hint {
             .refreshed
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
         {
-            self.windows = snapshot(cfg)?;
-            self.links = links(&self.windows);
             self.refreshed = Some(Instant::now());
+            match snapshot(cfg) {
+                Ok(windows) => {
+                    self.windows = windows;
+                    self.links = links(&self.windows);
+                }
+                Err(error) => {
+                    // Keep the refresh timestamp on failure too, so a persistent error
+                    // does not re-enumerate every window on every mouse move.
+                    self.windows.clear();
+                    self.links.clear();
+                    self.show(&[])?;
+                    crate::input::edge_cursor(None);
+                    return Err(error);
+                }
+            }
         }
         let Some(seed) = hit(&self.links, point, radius(point), None) else {
             self.show(&[])?;

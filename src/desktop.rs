@@ -449,21 +449,22 @@ pub fn allowed(hwnd: HWND, exclusions: &[Identity]) -> bool {
                 continue;
             }
         }
-        if !rule.name.is_empty() {
-            let window_name = cached_name.get_or_insert_with(|| name(hwnd));
-            if window_name.is_empty() || rule.name.eq_ignore_ascii_case(window_name) {
-                return false;
-            }
-            continue;
+        let window_name = if rule.name.is_empty() {
+            ""
+        } else {
+            cached_name.get_or_insert_with(|| name(hwnd)).as_str()
+        };
+        let window_title = cached_title.as_deref().unwrap_or("");
+        if rule.matches_or_unknown(window_name, &window_class, window_title) {
+            return false;
         }
-        return false;
     }
     true
 }
 fn excluded_or_unknown(id: &Identity, exclusions: &[Identity]) -> bool {
     exclusions
         .iter()
-        .any(|rule| rule.matches(id) || (!rule.name.is_empty() && id.name.is_empty()))
+        .any(|rule| rule.matches_or_unknown(&id.name, &id.class, &id.title))
 }
 fn matches(hwnd: HWND, selector: &Selector) -> bool {
     let Some(window_class) = eligible_class(hwnd) else {
@@ -1412,7 +1413,12 @@ mod tests {
     fn topmost_does_not_report_success_when_the_target_stops_processing() {
         let window = TopmostWindow::new(true, std::time::Duration::from_secs(5));
         let error = set_topmost(window.hwnd, Switch::Toggle).unwrap_err();
-        assert!(error.contains("timed out"), "{error}");
+        // Depending on the system's hung-window threshold, the target is either
+        // reported as unresponsive or as timing out; both must never be success.
+        assert!(
+            error.contains("timed out") || error.contains("Window unresponsive"),
+            "{error}"
+        );
         assert!(topmost(window.hwnd).unwrap());
     }
     #[test]

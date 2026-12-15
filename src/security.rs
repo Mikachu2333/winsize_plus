@@ -317,6 +317,9 @@ pub fn instance_mutex(name: &[u16]) -> Result<(HANDLE, u32), (u32, String)> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        // A successful CreateMutexExW does not reset the last error; clear it so a new
+        // instance never mistakes a stale value for ERROR_ALREADY_EXISTS.
+        SetLastError(ERROR_SUCCESS);
         let handle = CreateMutexExW(
             &attributes,
             name.as_ptr(),

@@ -274,11 +274,18 @@ fn normal_token_with_shell(
         return Ok(current);
     }
     // The desktop owner can differ from the administrator who supplied UAC credentials.
-    if let Some(shell) = shell()? {
-        return Ok(shell);
-    }
+    let shell_error = match shell() {
+        Ok(Some(shell)) => return Ok(shell),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    // An elevated desktop shell is refused above, but this process may still hold its
+    // own ordinary linked token; try that before surfacing the shell failure.
     if let Some(linked) = linked_token(current.as_raw_handle())? {
         return Ok(linked);
+    }
+    if let Some(error) = shell_error {
+        return Err(error);
     }
     // A logon task can run before Explorer creates its desktop window. Keep this
     // below the resident initialization watchdog and retry only a missing shell.

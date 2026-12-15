@@ -257,11 +257,15 @@ impl App {
         self.overlay.hide_tip()
     }
     fn load(&mut self, automatic: bool) -> Result<(), String> {
-        let bytes = crate::config_access::read(&self.path).ok();
-        if automatic && bytes.is_some() && bytes == self.snapshot {
+        // One snapshot read serves both the unchanged check and the reload; comparing the
+        // committed bytes avoids a second worker read and a torn comparison.
+        let loaded = config::load_snapshot(&self.path, None)?;
+        if automatic
+            && loaded.write_error.is_none()
+            && self.snapshot.as_deref() == Some(loaded.bytes.as_slice())
+        {
             return Ok(());
         }
-        let loaded = config::load_snapshot(&self.path, None)?;
         let mut cfg = loaded.config;
         let snapshot = loaded.bytes;
         let unsaved = loaded.write_error;
@@ -377,7 +381,12 @@ impl App {
                 self.operations.cancel();
                 self.close_prompt_without_focus();
                 let paused = !self.paused;
-                input::set_paused(paused)?;
+                if let Err(error) = input::set_paused(paused) {
+                    // A timed-out request can still have run on the hook thread; adopt the
+                    // worker's published state so event filtering and hooks stay aligned.
+                    self.paused = input::paused();
+                    return Err(error);
+                }
                 self.paused = paused;
                 self.drag = None;
                 self.cast.clear();

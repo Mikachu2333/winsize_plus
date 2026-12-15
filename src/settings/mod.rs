@@ -112,19 +112,9 @@ pub fn close_for_restart() -> Result<bool, String> {
     Ok(true)
 }
 pub fn open() -> Result<(), String> {
-    unsafe {
-        let existing = FindWindowW(CLASS, null());
-        if !existing.is_null() {
-            let show = if IsIconic(existing) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            };
-            ShowWindowAsync(existing, show);
-            SetForegroundWindow(existing);
-            PostMessageW(existing, SEARCH_FOCUS, 0, 0);
-            return Ok(());
-        }
+    if unsafe { !FindWindowW(CLASS, null()).is_null() } {
+        focus_existing();
+        return Ok(());
     }
     Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .arg("--settings")
@@ -294,6 +284,7 @@ struct Editor {
     pending: Option<Instant>,
     dirty: BTreeSet<usize>,
     disk_check: Instant,
+    disk_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     overlay: Overlay,
     preview: Preview,
     clock: FrameClock,
@@ -523,6 +514,49 @@ impl Editor {
             destroy_rows(rows);
         }
     }
+    /// Hide a cached page and negate its control IDs so it cannot receive notifications.
+    fn hide_cached_rows(rows: &[Row]) {
+        for row in rows {
+            for hwnd in row.controls {
+                if !hwnd.is_null() {
+                    unsafe {
+                        ShowWindow(hwnd, SW_HIDE);
+                        SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
+                    }
+                }
+            }
+        }
+    }
+    /// Restore control IDs and show the rows of the page becoming active.
+    fn show_cached_rows(rows: &[Row]) {
+        for row in rows {
+            for hwnd in row.controls {
+                if !hwnd.is_null() {
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
+    }
+    fn mark_active_tab(&self, tab: usize) {
+        for (index, hwnd) in self.tabs.iter().enumerate() {
+            unsafe {
+                SetPropW(
+                    *hwnd,
+                    w!("SelectedTab"),
+                    usize::from(index == tab) as HANDLE,
+                );
+                InvalidateRect(*hwnd, null(), 0);
+            }
+        }
+        for hwnd in &self.axis_controls {
+            unsafe {
+                ShowWindow(*hwnd, if tab == 5 { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
     fn switch_page(&mut self, tab: usize, axis: usize) -> Result<(), String> {
         if self.tab == tab && self.axis == axis {
             return Ok(());
@@ -533,16 +567,7 @@ impl Editor {
         let old_scroll = self.scroll[1];
         let old_key = (old_tab, if old_tab == 5 { old_axis } else { 0 });
         let rows = std::mem::take(&mut self.rows);
-        for row in &rows {
-            for hwnd in row.controls {
-                if !hwnd.is_null() {
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                        SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
-                    }
-                }
-            }
-        }
+        Self::hide_cached_rows(&rows);
         self.pages.insert(old_key, (rows, old_scroll));
         self.tab = tab;
         self.axis = axis;
@@ -555,31 +580,8 @@ impl Editor {
         if let Some((rows, scroll)) = self.pages.remove(&key) {
             self.rows = rows;
             self.scroll[1] = scroll;
-            for row in &self.rows {
-                for hwnd in row.controls {
-                    if !hwnd.is_null() {
-                        unsafe {
-                            SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
-                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        }
-                    }
-                }
-            }
-            for (index, hwnd) in self.tabs.iter().enumerate() {
-                unsafe {
-                    SetPropW(
-                        *hwnd,
-                        w!("SelectedTab"),
-                        usize::from(index == tab) as HANDLE,
-                    );
-                    InvalidateRect(*hwnd, null(), 0);
-                }
-            }
-            for hwnd in &self.axis_controls {
-                unsafe {
-                    ShowWindow(*hwnd, if tab == 5 { SW_SHOW } else { SW_HIDE });
-                }
-            }
+            Self::show_cached_rows(&self.rows);
+            self.mark_active_tab(tab);
             self.update_axis_controls();
             self.update_values();
             self.layout()?;
@@ -597,31 +599,8 @@ impl Editor {
                 if let Some((rows, scroll)) = self.pages.remove(&old_key) {
                     self.rows = rows;
                     self.scroll[1] = scroll;
-                    for row in &self.rows {
-                        for hwnd in row.controls {
-                            if !hwnd.is_null() {
-                                unsafe {
-                                    SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
-                                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                }
-                            }
-                        }
-                    }
-                    for (index, hwnd) in self.tabs.iter().enumerate() {
-                        unsafe {
-                            SetPropW(
-                                *hwnd,
-                                w!("SelectedTab"),
-                                usize::from(index == old_tab) as HANDLE,
-                            );
-                            InvalidateRect(*hwnd, null(), 0);
-                        }
-                    }
-                    for hwnd in &self.axis_controls {
-                        unsafe {
-                            ShowWindow(*hwnd, if old_tab == 5 { SW_SHOW } else { SW_HIDE });
-                        }
-                    }
+                    Self::show_cached_rows(&self.rows);
+                    self.mark_active_tab(old_tab);
                     self.update_axis_controls();
                     let _ = self.layout();
                 }
@@ -2539,11 +2518,19 @@ impl Editor {
                     value(n)
                 }
                 Kind::Text => value(caption(row.c(0))),
-                Kind::Choice(_) if self.doc[section][key].is_integer() => value(
-                    Self::selected_value(row, 0)
-                        .parse::<i64>()
-                        .map_err(|error| error.to_string())?,
-                ),
+                Kind::Choice(_)
+                    if self
+                        .doc
+                        .get(section)
+                        .and_then(|table| table.get(key))
+                        .is_some_and(Item::is_integer) =>
+                {
+                    value(
+                        Self::selected_value(row, 0)
+                            .parse::<i64>()
+                            .map_err(|error| error.to_string())?,
+                    )
+                }
                 Kind::Font | Kind::Choice(_) => value(Self::selected_value(row, 0)),
                 Kind::Color(format) => {
                     let channels: Vec<u8> = (3..3 + format.count())
@@ -2557,9 +2544,11 @@ impl Editor {
                             })
                         })
                         .collect::<Result<_, _>>()?;
-                    if *format == ColorChannels::Rgba {
+                    if *format == ColorChannels::Rgba
+                        && let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut)
+                    {
                         config::assign(
-                            &mut draft[section]["opacity"],
+                            table.entry("opacity").or_insert(Item::None),
                             value(i64::from(channels[3])),
                         );
                     }
@@ -2604,34 +2593,47 @@ impl Editor {
                                 config::command_name(existing) == config::command_name(&name)
                             }
                         };
-                        if draft[section]
-                            .as_table()
-                            .unwrap()
+                        let Some(table) = draft.get(section).and_then(Item::as_table) else {
+                            return Err(format!("{section}: expected a table"));
+                        };
+                        if table
                             .iter()
                             .any(|(existing, _)| existing != key && taken(existing))
                         {
                             return Err(self.cfg.tr("Name already exists", "名称已存在").into());
                         }
-                        rename_entry(draft[section].as_table_mut().unwrap(), key, &name);
+                        let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut) else {
+                            return Err(format!("{section}: expected a table"));
+                        };
+                        rename_entry(table, key, &name);
                         if section == "presets" {
                             for bindings in ["keys", "commands"] {
-                                for (_, item) in draft[bindings].as_table_mut().unwrap().iter_mut()
+                                if let Some(table) =
+                                    draft.get_mut(bindings).and_then(Item::as_table_mut)
                                 {
-                                    if item.as_str().is_some_and(|v| {
-                                        config::command_name(v) == config::command_name(key)
-                                    }) {
-                                        config::assign(item, value(&name));
+                                    for (_, item) in table.iter_mut() {
+                                        if item.as_str().is_some_and(|v| {
+                                            config::command_name(v) == config::command_name(key)
+                                        }) {
+                                            config::assign(item, value(&name));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    config::assign(&mut draft[section][&name], value(text));
+                    let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut) else {
+                        return Err(format!("{section}: expected a table"));
+                    };
+                    config::assign(table.entry(&name).or_insert(Item::None), value(text));
                     continue;
                 }
                 _ => continue,
             };
-            config::assign(&mut draft[section][key], replacement);
+            let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut) else {
+                return Err(format!("{section}: expected a table"));
+            };
+            config::assign(table.entry(key).or_insert(Item::None), replacement);
         }
         Ok(draft)
     }
@@ -2705,7 +2707,13 @@ impl Editor {
                 } else {
                     name
                 };
-                if self.doc[&row.field.section].get(&name).is_some() && name != row.field.key {
+                if self
+                    .doc
+                    .get(&row.field.section)
+                    .and_then(|table| table.get(&name))
+                    .is_some()
+                    && name != row.field.key
+                {
                     row.field.key = name.clone();
                     row.field.label = name.clone();
                     set_text(row.c(1), &name);
@@ -2931,8 +2939,10 @@ impl Editor {
                         set_text(row.c(0), text);
                         let rgb =
                             u32::from_str_radix(text.trim_start_matches('#'), 16).unwrap_or(0);
-                        let a = self.doc[&row.field.section]
-                            .get("opacity")
+                        let a = self
+                            .doc
+                            .get(&row.field.section)
+                            .and_then(|table| table.get("opacity"))
                             .and_then(Item::as_integer)
                             .unwrap_or(255);
                         for (i, n) in [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, a as u32]
@@ -3082,10 +3092,13 @@ impl Editor {
             "presets" => (1..=999).map(|n| format!("Region{n}")).collect(),
             _ => (1..=999).map(|n| format!("Command{n}")).collect(),
         };
+        let Some(table) = draft.get(section).and_then(Item::as_table) else {
+            return Err(format!("{section}: expected a table"));
+        };
         let name = names
             .into_iter()
             .find(|n| {
-                !draft[section].as_table().unwrap().iter().any(|(k, _)| {
+                !table.iter().any(|(k, _)| {
                     if section == "keys" {
                         config::vk(k) == config::vk(n)
                     } else {
@@ -3106,7 +3119,10 @@ impl Editor {
         } else {
             "Help".into()
         };
-        draft[section][&name] = value(text);
+        let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut) else {
+            return Err(format!("{section}: expected a table"));
+        };
+        table.insert(&name, value(text));
         if section == "presets" {
             self.selected = Some(name);
         }
@@ -3125,15 +3141,20 @@ impl Editor {
             return Err(error);
         }
         let mut draft = self.doc.clone();
-        draft[&section].as_table_mut().unwrap().remove(&key);
+        let Some(table) = draft.get_mut(&section).and_then(Item::as_table_mut) else {
+            return Err(format!("{section}: expected a table"));
+        };
+        table.remove(&key);
         if section == "presets" {
             for section in ["keys", "commands"] {
-                for (_, item) in draft[section].as_table_mut().unwrap().iter_mut() {
-                    if item
-                        .as_str()
-                        .is_some_and(|n| config::command_name(n) == config::command_name(&key))
-                    {
-                        config::assign(item, value(""));
+                if let Some(table) = draft.get_mut(section).and_then(Item::as_table_mut) {
+                    for (_, item) in table.iter_mut() {
+                        if item
+                            .as_str()
+                            .is_some_and(|n| config::command_name(n) == config::command_name(&key))
+                        {
+                            config::assign(item, value(""));
+                        }
                     }
                 }
             }
@@ -3151,8 +3172,10 @@ impl Editor {
         let picked = Self::selected_value(row, 3);
         self.save()?;
         let mut draft = self.doc.clone();
-        let array = draft[&section][&key]
-            .as_array_mut()
+        let array = draft
+            .get_mut(&section)
+            .and_then(|table| table.get_mut(&key))
+            .and_then(Item::as_array_mut)
             .ok_or("font_fallbacks")?;
         let mut next_selection = None;
         if action == 4 {
@@ -3200,8 +3223,10 @@ impl Editor {
         let key = row.field.key.clone();
         self.save()?;
         let mut draft = self.doc.clone();
-        let array = draft[&section][&key]
-            .as_array_mut()
+        let array = draft
+            .get_mut(&section)
+            .and_then(|table| table.get_mut(&key))
+            .and_then(Item::as_array_mut)
             .ok_or("Font list")?;
         if from < array.len() && to < array.len() && from != to {
             let font = array.remove(from);
@@ -3317,8 +3342,12 @@ impl Editor {
             self.save()?;
             if matches!(id, AXIS_BOTH | AXIS_CUSTOM) {
                 let mut draft = self.doc.clone();
-                draft["crosshair"]["mode"] =
-                    value(if id == AXIS_BOTH { "unified" } else { "custom" });
+                if let Some(crosshair) = draft.get_mut("crosshair").and_then(Item::as_table_mut) {
+                    crosshair.insert(
+                        "mode",
+                        value(if id == AXIS_BOTH { "unified" } else { "custom" }),
+                    );
+                }
                 self.commit_document(draft)?;
                 self.invalidate_pages();
                 if id == AXIS_BOTH {
@@ -3383,8 +3412,10 @@ impl Editor {
                 let target = self.rows.iter().position(|r| {
                     if source == "presets" {
                         r.field.section == "keys"
-                            && self.doc["keys"]
-                                .get(&r.field.key)
+                            && self
+                                .doc
+                                .get("keys")
+                                .and_then(|table| table.get(&r.field.key))
                                 .and_then(Item::as_str)
                                 .is_some_and(|v| config::command_name(v) == normalized)
                     } else {
@@ -3515,8 +3546,13 @@ impl Editor {
             self.update_enabled_controls();
             match self.collect().and_then(|draft| Config::parse(&draft)) {
                 Ok(cfg) => {
+                    let font_changed = self.cfg.font != cfg.font
+                        || self.cfg.font_size != cfg.font_size
+                        || self.cfg.font_bold != cfg.font_bold
+                        || self.cfg.font_italic != cfg.font_italic;
+                    // A font change already re-rendered the preview inside refresh_display.
                     self.apply_config(cfg)?;
-                    if self.tab != 0 && self.tab != 4 {
+                    if !font_changed && self.tab != 0 && self.tab != 4 {
                         self.render()?;
                     }
                     if matches!(kind, Kind::Color(_)) {
@@ -3636,8 +3672,27 @@ impl Editor {
         self.preview.tick(&self.cfg)?;
         if self.dirty.is_empty() && now.duration_since(self.disk_check) >= Duration::from_secs(1) {
             self.disk_check = now;
-            let disk = config::read_settings(&self.path)?;
-            if disk != self.original {
+            // Cheap metadata probe first: the full read below impersonates the ordinary
+            // user on a fresh worker thread and may wait for the configuration mutex.
+            let stamp = std::fs::metadata(&self.path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            let mut disk = None;
+            if stamp.is_none() || stamp != self.disk_stamp {
+                match config::read_settings(&self.path) {
+                    Ok(text) => {
+                        self.disk_stamp = stamp;
+                        disk = Some(text);
+                    }
+                    // A busy or briefly locked file is retried on the next tick instead of
+                    // replacing the current status with a transient error.
+                    Err(error) if transient_config_error(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(disk) = disk
+                && disk != self.original
+            {
                 let loaded = config::load_snapshot(&self.path, None)?;
                 self.original = loaded.text;
                 self.search.stale = true;
@@ -3835,12 +3890,35 @@ fn sidebar_size(total: i32, dpi: i32, text_width: i32) -> i32 {
         .clamp(scale(160), scale(240))
         .min(total * 28 / 100)
 }
+/// Lock/busy errors from another writer are retried on the next poll instead of being
+/// shown as a persistent failure. `os error 32/33` are sharing and lock violations.
+fn transient_config_error(error: &str) -> bool {
+    error.contains("Config busy") || error.contains("os error 32") || error.contains("os error 33")
+}
+/// Width and height the standard resizable settings frame adds around a client area.
+fn window_frame(dpi: u32) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid stack RECT; the call only reads the style and DPI.
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            0,
+            WS_EX_CONTROLPARENT,
+            dpi.max(96),
+        );
+    }
+    ((rect.right - rect.left).max(0), (rect.bottom - rect.top).max(0))
+}
 fn minimum_window_size(dpi: u32, work: (i32, i32)) -> POINT {
+    let dpi = dpi.max(96);
     let scale =
-        |size: u32| (u64::from(size) * u64::from(dpi.max(96)) / 96).min(i32::MAX as u64) as i32;
+        |size: u32| (u64::from(size) * u64::from(dpi) / 96).min(i32::MAX as u64) as i32;
+    let (frame_x, frame_y) = window_frame(dpi);
+    // Track sizes include the non-client frame, so add it to the 780x540 client minimum.
     POINT {
-        x: scale(780).min(work.0.max(1)),
-        y: scale(540).min(work.1.max(1)),
+        x: scale(780).saturating_add(frame_x).min(work.0.max(1)),
+        y: scale(540).saturating_add(frame_y).min(work.1.max(1)),
     }
 }
 fn with_editor(action: impl FnOnce(&mut Editor) -> Result<(), String>) {
@@ -4923,26 +5001,39 @@ fn drain_commands(hwnd: HWND) {
         }
     }
 }
+/// Bring the already running settings window to the foreground. Cross-process
+/// activation uses the async show so a hung instance cannot block this process.
+fn focus_existing() {
+    unsafe {
+        let hwnd = FindWindowW(CLASS, null());
+        if !hwnd.is_null() {
+            let show = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindowAsync(hwnd, show);
+            SetForegroundWindow(hwnd);
+            PostMessageW(hwnd, SEARCH_FOCUS, 0, 0);
+        }
+    }
+}
 pub fn run(path: &Path) -> Result<(), String> {
     unsafe {
-        let mutex = CreateMutexW(null(), 0, crate::identity::mutex(true).as_ptr());
-        if mutex.is_null() {
-            return Err(err());
-        }
-        let status = GetLastError();
+        let name = crate::identity::mutex(true);
+        // The user-scoped DACL and Medium label let a normal-integrity launch detect an
+        // elevated settings instance instead of failing with access denied.
+        let (mutex, status) = match crate::security::instance_mutex(&name) {
+            Ok(created) => created,
+            Err((code, _)) if code == ERROR_ACCESS_DENIED => {
+                focus_existing();
+                return Ok(());
+            }
+            Err((_, error)) => return Err(error),
+        };
         let _mutex = MutexHandle(mutex);
         if status == ERROR_ALREADY_EXISTS {
-            let hwnd = FindWindowW(CLASS, null());
-            if !hwnd.is_null() {
-                let show = if IsIconic(hwnd) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                };
-                ShowWindow(hwnd, show);
-                SetForegroundWindow(hwnd);
-                PostMessageW(hwnd, SEARCH_FOCUS, 0, 0);
-            }
+            focus_existing();
             return Ok(());
         }
         let loaded = config::load_snapshot(path, None)?;
@@ -4979,8 +5070,15 @@ pub fn run(path: &Path) -> Result<(), String> {
                 return Err(err());
             }
         }
-        let width = (1040 * dpi / 96).min(screen.work.width);
-        let height = (780 * dpi / 96).min(screen.work.height);
+        // 1040x780 is the client area; clamp the complete frame to the work area so
+        // the caption and borders never extend past its edges on small displays.
+        let (frame_x, frame_y) = window_frame(dpi as u32);
+        let width = (1040 * dpi / 96)
+            .saturating_add(frame_x)
+            .min(screen.work.width);
+        let height = (780 * dpi / 96)
+            .saturating_add(frame_y)
+            .min(screen.work.height);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
@@ -5092,6 +5190,7 @@ pub fn run(path: &Path) -> Result<(), String> {
             pending: None,
             dirty: BTreeSet::new(),
             disk_check: Instant::now(),
+            disk_stamp: None,
             overlay: Overlay::new()?,
             preview: Preview::new()?,
             tooltip: HoverTip::new(hwnd)?,
@@ -5262,10 +5361,10 @@ mod tests {
         let moved = editor.scroll[1];
         assert!(moved > parked);
         editor
-            .scroll_by(1, SB_ENDSCROLL as u16, SB_ENDSCROLL as i32)
+            .scroll_by(1, SB_ENDSCROLL as u16, SB_ENDSCROLL)
             .unwrap();
         assert_eq!(editor.scroll[1], moved, "SB_ENDSCROLL must not nudge the page");
-        editor.scroll_by(1, SB_TOP as u16, SB_TOP as i32).unwrap();
+        editor.scroll_by(1, SB_TOP as u16, SB_TOP).unwrap();
         assert_eq!(editor.scroll[1], 0);
         editor.scroll_by(1, u16::MAX, -100000).unwrap();
         editor.reveal_row(target).unwrap();
@@ -5709,6 +5808,7 @@ mod tests {
             pending: None,
             dirty: BTreeSet::new(),
             disk_check: Instant::now(),
+            disk_stamp: None,
             overlay: Overlay::new().unwrap(),
             preview: Preview::new().unwrap(),
             tooltip: HoverTip::new(hwnd).unwrap(),
@@ -5769,7 +5869,9 @@ mod tests {
             assert!(size.y > 0 && size.y <= work.1);
         }
         let ordinary = super::minimum_window_size(96, (1920, 1040));
-        assert_eq!((ordinary.x, ordinary.y), (780, 540));
+        let (frame_x, frame_y) = super::window_frame(96);
+        assert_eq!((ordinary.x, ordinary.y), (780 + frame_x, 540 + frame_y));
+        assert!(ordinary.x > 780 && ordinary.y > 540);
     }
     #[test]
     #[ignore = "uses temporary settings controls and isolated configuration files"]

@@ -138,6 +138,9 @@ struct PointerAction {
     canceled: bool,
 }
 thread_local! {static INPUT:RefCell<Input>=RefCell::new(Input::default());}
+/// Pause state published by the hook worker so the UI thread can re-read the actual
+/// state after a request times out instead of trusting its own optimistic copy.
+static PAUSED: AtomicBool = AtomicBool::new(false);
 thread_local! {static KEYBOARD_HOOK: Cell<HHOOK> = const {Cell::new(null_mut())};}
 thread_local! {
     static EVENTS: RefCell<Option<EventSender>> = const { RefCell::new(None) };
@@ -560,7 +563,12 @@ impl Input {
             Ok(())
         }
     }
+    #[cfg(test)]
     fn keyboard(&mut self, key: u32, down: bool, time: u32) -> bool {
+        self.advance_hold(time);
+        self.dispatch_key(key, down, time)
+    }
+    fn dispatch_key(&mut self, key: u32, down: bool, time: u32) -> bool {
         let eaten = self.keyboard_inner(key, down, time);
         if eaten && down && !matches!(key, LEFT | RIGHT) && self.pressed != 0 {
             self.mask_alt_menu = true;
@@ -583,7 +591,6 @@ impl Input {
             return false;
         }
         self.last_event = time;
-        self.advance_hold(time);
         let (index, flag) = bit(key);
         if self.eaten[index] & flag != 0 {
             if !down {
@@ -869,9 +876,11 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 let Ok(mut input) = cell.try_borrow_mut() else {
                     return (false, false);
                 };
+                // Advance the hold timer before masking so activation can still mask
+                // the matching Alt release; dispatch_key must not advance it a second time.
                 input.advance_hold(data.time);
                 let mask = input.masks_release(key, down);
-                (input.keyboard(key, down, data.time), mask)
+                (input.dispatch_key(key, down, data.time), mask)
             });
             // Drop the RefCell borrow before SendInput can reenter any hook.
             if mask && !eaten {
@@ -1366,6 +1375,9 @@ fn clear_pending_queues() {
         }
     });
 }
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Acquire)
+}
 pub fn set_paused(paused: bool) -> Result<(), String> {
     if !paused {
         // When resuming, drain and reset stale latches BEFORE re-installing live hooks
@@ -1375,8 +1387,12 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
     on_hook(move || {
         INPUT.with_borrow_mut(|input| {
             if input.paused == paused {
+                PAUSED.store(paused, Ordering::Release);
                 return Ok(());
             }
+            // Publish the committed state before touching hooks: if this action started
+            // before the UI timed out, the UI must observe the new state, not its old copy.
+            PAUSED.store(paused, Ordering::Release);
             // SAFETY: hooks are installed and removed on their owning worker thread.
             unsafe {
                 if paused {
@@ -1392,6 +1408,7 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
                         0,
                     );
                     if hook.is_null() {
+                        PAUSED.store(true, Ordering::Release);
                         return Err(err());
                     }
                     KEYBOARD_HOOK.with(|slot| slot.set(hook));
@@ -1402,6 +1419,7 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
             if let Err(error) = input.update_mouse() {
                 // A failed resume leaves capture paused as the tray still reports.
                 input.paused = true;
+                PAUSED.store(true, Ordering::Release);
                 unsafe {
                     let hook = KEYBOARD_HOOK.with(|slot| slot.replace(null_mut()));
                     if !hook.is_null() {
@@ -1508,6 +1526,8 @@ impl Hooks {
                         alt_held,
                     })
                 });
+                // The worker starts from Input::default(), which is not paused.
+                PAUSED.store(false, Ordering::Release);
                 // SAFETY: both hooks are installed, pumped and removed on this worker.
                 unsafe {
                     let hook = SetWindowsHookExW(
@@ -1618,6 +1638,7 @@ impl Hooks {
                         }
                         *input = Input::default();
                     });
+                    PAUSED.store(false, Ordering::Release);
                 }
             });
         let worker = match worker {

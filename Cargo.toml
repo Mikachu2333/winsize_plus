@@ -57,4 +57,6 @@ non_snake_case = "allow"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Keep the default unwinding so a panic on a config/geometry worker thread is reported
+# through its JoinHandle instead of aborting the whole resident process.
+panic = "unwind"

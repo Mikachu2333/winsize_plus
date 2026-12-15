@@ -31,9 +31,18 @@ pub struct Identity {
 }
 impl Identity {
     pub fn matches(&self, window: &Self) -> bool {
-        (self.name.is_empty() || self.name.eq_ignore_ascii_case(&window.name))
-            && (self.class.is_empty() || self.class == window.class)
-            && (self.title.is_empty() || self.title == window.title)
+        self.matches_fields(&window.name, &window.class, &window.title)
+    }
+    /// Every nonempty rule field must equal the window's field.
+    pub fn matches_fields(&self, name: &str, class: &str, title: &str) -> bool {
+        (self.name.is_empty() || self.name.eq_ignore_ascii_case(name))
+            && (self.class.is_empty() || self.class == class)
+            && (self.title.is_empty() || self.title == title)
+    }
+    /// Like `matches_fields`, but a rule that names a process also matches a window
+    /// whose process name could not be read, so unreadable targets never bypass it.
+    pub fn matches_or_unknown(&self, name: &str, class: &str, title: &str) -> bool {
+        self.matches_fields(name, class, title) || (!self.name.is_empty() && name.is_empty())
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1197,7 +1206,9 @@ fn migrate_default_regions(doc: &mut DocumentMut) {
         presets.remove(name);
     }
     for name in &numbered_regions {
-        presets.insert(name, defaults["presets"][name].clone());
+        if let Some(item) = defaults.get("presets").and_then(|table| table.get(name)) {
+            presets.insert(name, item.clone());
+        }
     }
     for section in ["keys", "commands"] {
         if let Some(table) = doc.get_mut(section).and_then(Item::as_table_mut) {
@@ -1354,12 +1365,18 @@ fn migrate(doc: &mut DocumentMut) -> Result<(), String> {
                 commands.remove(&example);
             }
         }
-        if doc["outline"].get("fill_opacity").is_none() {
+        if doc
+            .get("outline")
+            .and_then(|outline| outline.get("fill_opacity"))
+            .is_none()
+        {
             let alpha = legacy
                 .as_integer()
                 .filter(|n| *n >= 0 && *n < 255)
                 .unwrap_or(48);
-            doc["outline"]["fill_opacity"] = value(alpha);
+            if let Some(outline) = doc.get_mut("outline").and_then(Item::as_table_mut) {
+                outline.insert("fill_opacity", value(alpha));
+            }
         }
         if let Some(tip) = doc.get_mut("tip").and_then(Item::as_table_mut)
             && tip.get("font_size").and_then(Item::as_integer) == Some(16)
@@ -1427,7 +1444,9 @@ fn migrate_equal_thirds(doc: &mut DocumentMut) {
     }
     let defaults: DocumentMut = help().parse().expect("valid defaults");
     for (name, _) in old {
-        assign(&mut presets[&name], defaults["presets"][&name].clone());
+        if let Some(item) = defaults.get("presets").and_then(|table| table.get(&name)) {
+            assign(&mut presets[&name], item.clone());
+        }
     }
 }
 
@@ -1537,17 +1556,21 @@ fn recover(doc: &mut DocumentMut) -> Result<Config, String> {
                     }
                 } else if section == "presets"
                     && !error.contains("reserved")
-                    && doc[section][key]
-                        .as_str()
+                    && doc
+                        .get(section)
+                        .and_then(|table| table.get(key))
+                        .and_then(Item::as_str)
                         .is_none_or(|text| text.parse::<Layout>().is_err())
                     && let Some(fallback) = defaults.get("presets").and_then(|s| s.get("5/9"))
                 {
                     // A custom region has no default of its own. Keep its name, and with it
                     // every binding that refers to it, and substitute the centered region.
-                    assign(
-                        &mut doc[section][key],
-                        value(fallback.as_str().unwrap_or_default()),
-                    );
+                    if let Some(table) = doc.get_mut(section).and_then(Item::as_table_mut) {
+                        assign(
+                            table.entry(key).or_insert(Item::None),
+                            value(fallback.as_str().unwrap_or_default()),
+                        );
+                    }
                 } else if let Some(table) = doc.get_mut(section).and_then(Item::as_table_mut) {
                     table.remove(key);
                 } else {
@@ -1918,7 +1941,11 @@ fn load_snapshot_inner(path: &Path, edit: Option<(&Identity, Switch)>) -> Result
                 }
             }
             changed = true;
-            config = Config::parse(&doc)?;
+            // Re-parsing must not drop the fields recover() restored to defaults.
+            let warnings = std::mem::take(&mut config.warnings);
+            let mut reparsed = Config::parse(&doc)?;
+            reparsed.warnings = warnings;
+            config = reparsed;
         }
     }
     let (text, bytes, write_error) = if changed {
