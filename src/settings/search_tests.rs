@@ -90,12 +90,12 @@ fn search_timer_preserves_new_focus() {
     unsafe {
         SetFocus(other);
     }
-    assert_eq!(unsafe { GetFocus() }, other);
+    assert_eq!(unsafe { GetFocus() }, focus_target(other));
     // Also cover WM_TIMER already queued before KillTimer.
     send(root, WM_TIMER, SEARCH_TIMER, 0);
     assert_eq!(
         unsafe { GetFocus() },
-        other,
+        focus_target(other),
         "Delayed search reclaimed focus after user left search"
     );
     EDITOR.with_borrow(|slot| assert!(slot.as_ref().unwrap().search.query.is_empty()));

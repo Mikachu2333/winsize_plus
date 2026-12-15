@@ -382,6 +382,21 @@ fn remove_props(hwnd: HWND, names: &[*const u16]) {
         }
     }
 }
+fn focus_target(control: HWND) -> HWND {
+    // Editable combos delegate focus and text selection to their child edit.
+    unsafe {
+        if !control.is_null() && !GetPropW(control, w!("SettingsCombo")).is_null() {
+            let mut info = COMBOBOXINFO {
+                cbSize: size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            if GetComboBoxInfo(control, &mut info) != 0 && !info.hwndItem.is_null() {
+                return info.hwndItem;
+            }
+        }
+    }
+    control
+}
 fn caption(hwnd: HWND) -> String {
     unsafe {
         let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
@@ -1697,7 +1712,7 @@ impl Editor {
         let focus = self.rows.iter().find_map(|row| {
             row.controls
                 .iter()
-                .position(|&handle| !handle.is_null() && handle == focused)
+                .position(|&handle| !handle.is_null() && focus_target(handle) == focused)
                 .map(|slot| {
                     (
                         row.field.section.clone(),
@@ -1812,7 +1827,7 @@ impl Editor {
                 SetFocus(row.c(slot));
             }
             send(
-                row.c(slot),
+                focus_target(row.c(slot)),
                 EM_SETSEL,
                 (selection as usize) & 0xffff,
                 (selection >> 16) & 0xffff,
@@ -5482,7 +5497,7 @@ mod tests {
             assert!(!e.search.visible);
             assert_eq!(
                 unsafe { GetFocus() },
-                e.search_control(e.search.highlight.as_ref().unwrap())
+                focus_target(e.search_control(e.search.highlight.as_ref().unwrap()))
             );
             assert_eq!(e.original, original);
             assert!(e.dirty.is_empty());
