@@ -462,7 +462,8 @@ pub struct Overlay {
     _renderer: crate::label_text::Session,
 }
 fn scale(value: i32, dpi: i32) -> i32 {
-    (value * dpi + 48) / 96
+    let product = i64::from(value) * i64::from(dpi);
+    ((product + product.signum() * 48) / 96).clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 pub fn dark() -> bool {
     unsafe {
@@ -1246,6 +1247,16 @@ mod tests {
             );
             overlay.hide_tip();
         }
+    }
+    #[test]
+    fn wheel_scaling_is_symmetric() {
+        for dpi in [96, 120, 144, 192] {
+            for delta in [1, 15, 30, 120] {
+                assert_eq!(scale(-delta, dpi), -scale(delta, dpi));
+            }
+        }
+        assert_eq!(scale(-120, 96), -120);
+        assert_eq!(scale(i32::MAX, 192), i32::MAX);
     }
     #[test]
     fn long_tips_can_reach_both_ends_without_overflow() {
