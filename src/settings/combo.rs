@@ -457,10 +457,14 @@ unsafe extern "system" fn combo_proc(
             paint_edit_padding(hwnd, wp as HDC);
             return result;
         }
-        if matches!(
-            msg,
-            WM_WINDOWPOSCHANGED | WM_SETFONT | CB_SETITEMHEIGHT | WM_THEMECHANGED
-        ) {
+        if msg == WM_WINDOWPOSCHANGED {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            if lp == 0 || (*(lp as *const WINDOWPOS)).flags & SWP_NOSIZE == 0 {
+                center_edit(hwnd);
+            }
+            return result;
+        }
+        if matches!(msg, WM_SETFONT | CB_SETITEMHEIGHT | WM_THEMECHANGED) {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             center_edit(hwnd);
             return result;

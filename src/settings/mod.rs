@@ -565,14 +565,17 @@ impl Editor {
             }
         }
     }
-    /// Restore control IDs and show the rows of the page becoming active.
+    /// Restore control IDs and show the active, unculled rows of the page becoming active.
     fn show_cached_rows(rows: &[Row]) {
         for row in rows {
+            let show = !row.culled.get();
             for hwnd in row.controls {
                 if !hwnd.is_null() {
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_ID, -GetDlgCtrlID(hwnd) as isize);
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        if show {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
                     }
                 }
             }
@@ -1763,12 +1766,12 @@ impl Editor {
             }
         }
         self.update_axis_controls();
+        let lazy_rows = self.lazy_rows();
         for (index, field) in schema::fields(self.tab, self.axis, &self.cfg, &self.doc)
             .into_iter()
             .enumerate()
         {
-            let lazy = self.tab == 2
-                && self.cfg.presets.len() > 64
+            let lazy = lazy_rows
                 && field.section == "presets"
                 && matches!(field.kind, Kind::Mapping);
             let row = if lazy {
@@ -2268,8 +2271,14 @@ impl Editor {
         }
         Ok(())
     }
+    fn lazy_rows(&self) -> bool {
+        self.tab == 2 && self.cfg.presets.len() > 64
+    }
+    fn culls_rows(&self) -> bool {
+        self.lazy_rows() || (self.tab != 5 && self.rows.len() > 8)
+    }
     fn position_visible_rows(&mut self) {
-        if self.tab != 2 || self.cfg.presets.len() <= 64 {
+        if !self.culls_rows() {
             return;
         }
         let mut client = RECT::default();
@@ -2277,26 +2286,39 @@ impl Editor {
             GetClientRect(self.panes[1], &mut client);
         }
         let focus = unsafe { GetFocus() };
+        let focus_parent = if focus.is_null() {
+            null_mut()
+        } else {
+            unsafe { GetParent(focus) }
+        };
+        let lazy = self.lazy_rows();
         let start = self.scroll[1];
         let end = start + client.bottom;
+        let mut ops: Vec<(HWND, i32, i32, u32)> = Vec::new();
         for (index, row) in self.rows.iter_mut().enumerate() {
             let (top, bottom) = row.range.get();
             if row.c(0).is_null() && matches!(row.field.kind, Kind::Mapping) {
                 continue;
             }
+            let has_focus = !focus.is_null()
+                && row
+                    .controls
+                    .iter()
+                    .any(|&c| !c.is_null() && (c == focus || c == focus_parent));
             // Keep one viewport on either side for short scrolls. Editable rows
             // remain alive until their values have been committed to the document.
-            if (bottom < start - client.bottom || top > end + client.bottom)
+            if lazy
+                && (bottom < start - client.bottom || top > end + client.bottom)
                 && matches!(row.field.kind, Kind::Mapping)
                 && row.field.section == "presets"
                 && !self.dirty.contains(&index)
-                && (focus.is_null() || !row.controls.contains(&focus))
+                && !has_focus
                 && !row.has_pending_input(&self.doc)
             {
                 row.release_controls();
                 continue;
             }
-            let visible = bottom >= start && top <= end;
+            let visible = has_focus || (bottom >= start && top <= end);
             if !visible {
                 if !row.culled.replace(true) {
                     let mut shown = 0;
@@ -2306,21 +2328,42 @@ impl Editor {
                                 != 0
                         {
                             shown |= 1 << slot;
-                            unsafe {
-                                ShowWindow(control, SW_HIDE);
-                            }
+                            ops.push((
+                                control,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_NOREDRAW
+                                    | SWP_HIDEWINDOW,
+                            ));
                         }
                     }
                     row.shown.set(shown);
                 }
                 continue;
             }
+            let was_culled = row.culled.get();
             let delta = row.positioned_scroll.get() - self.scroll[1];
             for (slot, &control) in row.controls.iter().enumerate() {
                 if control.is_null() {
                     continue;
                 }
-                if delta != 0 {
+                let show = was_culled && (row.shown.get() & (1 << slot) != 0);
+                if was_culled && !show {
+                    continue;
+                }
+                if !was_culled
+                    && unsafe { GetWindowLongW(control, GWL_STYLE) } as u32 & WS_VISIBLE == 0
+                {
+                    continue;
+                }
+                if delta == 0 && !show {
+                    continue;
+                }
+                let (x, y) = if delta != 0 {
                     unsafe {
                         let mut rect = RECT::default();
                         GetWindowRect(control, &mut rect);
@@ -2330,25 +2373,40 @@ impl Editor {
                             (&mut rect as *mut RECT).cast(),
                             2,
                         );
-                        SetWindowPos(
-                            control,
-                            null_mut(),
-                            rect.left,
-                            rect.top + delta,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                        );
+                        (rect.left, rect.top + delta)
                     }
+                } else {
+                    (0, 0)
+                };
+                let mut flags =
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+                if delta == 0 {
+                    flags |= SWP_NOMOVE;
                 }
-                if row.culled.get() && row.shown.get() & (1 << slot) != 0 {
-                    unsafe {
-                        ShowWindow(control, SW_SHOWNOACTIVATE);
-                    }
+                if show {
+                    flags |= SWP_SHOWWINDOW;
                 }
+                ops.push((control, x, y, flags));
             }
             row.culled.set(false);
             row.positioned_scroll.set(self.scroll[1]);
+        }
+        if ops.is_empty() {
+            return;
+        }
+        unsafe {
+            let mut batch = BeginDeferWindowPos(ops.len() as i32);
+            for &(control, x, y, flags) in &ops {
+                if batch.is_null() {
+                    break;
+                }
+                batch = DeferWindowPos(batch, control, null_mut(), x, y, 0, 0, flags);
+            }
+            if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+                for &(control, x, y, flags) in &ops {
+                    SetWindowPos(control, null_mut(), x, y, 0, 0, flags);
+                }
+            }
         }
     }
     fn scroll_by(&mut self, pane: usize, command: u16, delta: i32) -> Result<(), String> {
@@ -2391,12 +2449,15 @@ impl Editor {
             return Ok(());
         }
         self.tooltip.hide();
-        if pane == 1 && self.cfg.presets.len() > 64 && self.tab == 2 {
-            let _redraw = RedrawGuard::new(self.panes[1]);
-            if self.materialize_visible()? {
-                self.layout()?;
-            } else {
-                self.position_visible_rows();
+        if pane == 1 && self.culls_rows() {
+            {
+                let _redraw = RedrawGuard::new(self.panes[1]);
+                if self.lazy_rows() && self.materialize_visible()? {
+                    self.layout()?;
+                } else {
+                    self.position_visible_rows();
+                }
+                self.update_search_highlight();
             }
             let info = SCROLLINFO {
                 cbSize: size_of::<SCROLLINFO>() as u32,
@@ -2407,56 +2468,59 @@ impl Editor {
             unsafe {
                 SetScrollInfo(self.panes[1], SB_VERT, &info, 1);
             }
-            self.update_search_highlight();
             return Ok(());
         }
         // Move existing child controls only; measurements and row layout stay unchanged.
-        let _redraw = RedrawGuard::new(self.panes[pane]);
-        unsafe {
-            let mut child = GetWindow(self.panes[pane], GW_CHILD);
-            let mut batch = BeginDeferWindowPos(64);
-            while !child.is_null() && !batch.is_null() {
-                if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0
-                    || GetDlgCtrlID(child) == 99
-                {
+        {
+            let _redraw = RedrawGuard::new(self.panes[pane]);
+            unsafe {
+                let mut child = GetWindow(self.panes[pane], GW_CHILD);
+                let mut batch = BeginDeferWindowPos(64);
+                while !child.is_null() && !batch.is_null() {
+                    if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0
+                        || GetDlgCtrlID(child) == 99
+                    {
+                        child = GetWindow(child, GW_HWNDNEXT);
+                        continue;
+                    }
+                    let mut position = RECT::default();
+                    GetWindowRect(child, &mut position);
+                    MapWindowPoints(
+                        null_mut(),
+                        self.panes[pane],
+                        (&mut position as *mut RECT).cast(),
+                        2,
+                    );
+                    batch = DeferWindowPos(
+                        batch,
+                        child,
+                        null_mut(),
+                        position.left,
+                        position.top + before - self.scroll[pane],
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOCOPYBITS,
+                    );
                     child = GetWindow(child, GW_HWNDNEXT);
-                    continue;
                 }
-                let mut position = RECT::default();
-                GetWindowRect(child, &mut position);
-                MapWindowPoints(
-                    null_mut(),
-                    self.panes[pane],
-                    (&mut position as *mut RECT).cast(),
-                    2,
-                );
-                batch = DeferWindowPos(
-                    batch,
-                    child,
-                    null_mut(),
-                    position.left,
-                    position.top + before - self.scroll[pane],
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOCOPYBITS,
-                );
-                child = GetWindow(child, GW_HWNDNEXT);
+                if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+                    // Recompute absolute positions even if a failed batch moved some children.
+                    return self.layout();
+                }
             }
-            if batch.is_null() || EndDeferWindowPos(batch) == 0 {
-                // Recompute absolute positions even if a failed batch moved some children.
-                return self.layout();
-            }
-            if pane == 1 {
-                let info = SCROLLINFO {
-                    cbSize: size_of::<SCROLLINFO>() as u32,
-                    fMask: SIF_POS,
-                    nPos: self.scroll[pane],
-                    ..Default::default()
-                };
+            self.update_search_highlight();
+        }
+        if pane == 1 {
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                nPos: self.scroll[pane],
+                ..Default::default()
+            };
+            unsafe {
                 SetScrollInfo(self.panes[pane], SB_VERT, &info, 1);
             }
         }
-        self.update_search_highlight();
         Ok(())
     }
     fn selected_value(row: &Row, slot: usize) -> String {
@@ -3991,6 +4055,65 @@ fn forward_search_wheel(root: HWND, wp: WPARAM, lp: LPARAM) -> bool {
     }
     false
 }
+fn eq_ascii_ci(wide: &[u16], expected: &str) -> bool {
+    wide.len() == expected.len()
+        && wide
+            .iter()
+            .zip(expected.bytes())
+            .all(|(&a, b)| a <= 0x7f && (a as u8).eq_ignore_ascii_case(&b))
+}
+fn class_is(hwnd: HWND, expected: &str) -> bool {
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    len >= 0 && eq_ascii_ci(&buf[..len as usize], expected)
+}
+unsafe fn can_coalesce_wheel(
+    root: HWND,
+    editor: &Editor,
+    pane: usize,
+    sidebar: &RECT,
+    client: &RECT,
+    msg: &MSG,
+) -> bool {
+    unsafe {
+        if msg.hwnd != root && IsChild(root, msg.hwnd) == 0 {
+            return false;
+        }
+        let mut point = POINT {
+            x: msg.lParam as u16 as i16 as i32,
+            y: (msg.lParam >> 16) as u16 as i16 as i32,
+        };
+        let list = editor.search.list;
+        if !list.is_null() && IsWindowVisible(list) != 0 {
+            let mut list_rect = RECT::default();
+            if GetWindowRect(list, &mut list_rect) != 0 && PtInRect(&list_rect, point) != 0 {
+                return false;
+            }
+        }
+        if msg.hwnd != root {
+            if msg.hwnd == list
+                || editor.active_combo.is_some()
+                || !GetPropW(msg.hwnd, w!("OwnerCombo")).is_null()
+                || class_is(msg.hwnd, "listbox")
+            {
+                return false;
+            }
+            let combo = if !GetPropW(msg.hwnd, w!("SettingsCombo")).is_null() {
+                msg.hwnd
+            } else {
+                GetPropW(msg.hwnd, w!("ComboEdit"))
+            };
+            if !combo.is_null() && send(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                return false;
+            }
+        }
+        if usize::from(PtInRect(sidebar, point) == 0) != pane {
+            return false;
+        }
+        ScreenToClient(root, &mut point);
+        PtInRect(client, point) != 0
+    }
+}
 unsafe extern "system" fn control_proc(
     hwnd: HWND,
     message: u32,
@@ -4023,16 +4146,17 @@ unsafe extern "system" fn control_proc(
                 return result;
             }
         }
-        let combo = GetPropW(hwnd, w!("OwnerCombo"));
         if message == WM_WINDOWPOSCHANGING
             && lp != 0
-            && !combo.is_null()
             && (*(lp as *const WINDOWPOS)).flags & SWP_NOSIZE == 0
         {
-            let result = DefSubclassProc(hwnd, message, wp, lp);
-            // SAFETY: Windows supplies a writable WINDOWPOS for WM_WINDOWPOSCHANGING.
-            size_dropdown(root as HWND, combo, &mut *(lp as *mut WINDOWPOS));
-            return result;
+            let combo = GetPropW(hwnd, w!("OwnerCombo"));
+            if !combo.is_null() {
+                let result = DefSubclassProc(hwnd, message, wp, lp);
+                // SAFETY: Windows supplies a writable WINDOWPOS for WM_WINDOWPOSCHANGING.
+                size_dropdown(root as HWND, combo, &mut *(lp as *mut WINDOWPOS));
+                return result;
+            }
         }
         if message == WM_NCDESTROY {
             remove_props(
@@ -4058,6 +4182,33 @@ unsafe extern "system" fn control_proc(
                 ],
             );
             RemoveWindowSubclass(hwnd, Some(control_proc), 1);
+            return DefSubclassProc(hwnd, message, wp, lp);
+        }
+        if !matches!(
+            message,
+            WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_MOUSEWHEEL
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_LBUTTONDOWN
+                | WM_PASTE
+                | WM_SETTEXT
+                | WM_SETFONT
+                | WM_KEYDOWN
+                | WM_SYSKEYDOWN
+                | WM_CHAR
+                | WM_SYSCHAR
+                | WM_GETDLGCODE
+                | WM_IME_STARTCOMPOSITION
+                | WM_IME_ENDCOMPOSITION
+                | WM_SIZE
+                | EDIT_LAYOUT
+                | EM_REPLACESEL
+                | WM_CUT
+                | WM_UNDO
+                | WM_CLEAR
+        ) {
             return DefSubclassProc(hwnd, message, wp, lp);
         }
         let combo_edit = GetPropW(hwnd, w!("ComboEdit"));
@@ -4099,9 +4250,9 @@ unsafe extern "system" fn control_proc(
             }
             return DefSubclassProc(hwnd, message, wp, lp);
         }
-        let mut class = [0u16; 32];
-        let length = GetClassNameW(hwnd, class.as_mut_ptr(), 32);
-        let class = String::from_utf16_lossy(&class[..length as usize]);
+        let mut class_buf = [0u16; 32];
+        let length = GetClassNameW(hwnd, class_buf.as_mut_ptr(), 32);
+        let class = &class_buf[..length.max(0) as usize];
         let id = GetDlgCtrlID(hwnd);
         if !GetPropW(hwnd, w!("ShortcutCapture")).is_null() {
             let hint = GetDlgItem(GetParent(hwnd), id + 4);
@@ -4227,18 +4378,20 @@ unsafe extern "system" fn control_proc(
                 return result;
             }
         }
-        if class.eq_ignore_ascii_case("button")
+        let is_button = eq_ascii_ci(class, "button");
+        let is_edit = eq_ascii_ci(class, "edit");
+        if is_button
             && message == WM_GETDLGCODE
             && lp != 0
             && (*(lp as *const MSG)).wParam == 13
         {
             return DefSubclassProc(hwnd, message, wp, lp) | DLGC_WANTMESSAGE as isize;
         }
-        if class.eq_ignore_ascii_case("button") && message == WM_KEYDOWN && wp == 13 {
+        if is_button && message == WM_KEYDOWN && wp == 13 {
             PostMessageW(hwnd, BM_CLICK, 0, 0);
             return 0;
         }
-        if class.eq_ignore_ascii_case("edit")
+        if is_edit
             && id != SEARCH_EDIT
             && matches!(message, WM_SIZE | EDIT_LAYOUT)
         {
@@ -4274,7 +4427,7 @@ unsafe extern "system" fn control_proc(
             );
             return result;
         }
-        if class.eq_ignore_ascii_case("edit") && message == WM_GETDLGCODE {
+        if is_edit && message == WM_GETDLGCODE {
             // Every edit is multiline (for vertical centering) and would therefore claim
             // all keys: Tab could not leave the field and Esc would close its parent
             // pane. Leave navigation to the dialog manager and keep only Enter, which
@@ -4289,7 +4442,7 @@ unsafe extern "system" fn control_proc(
             }
             return code;
         }
-        if class.eq_ignore_ascii_case("edit") && message == WM_CHAR && wp == 13 {
+        if is_edit && message == WM_CHAR && wp == 13 {
             PostMessageW(
                 GetParent(hwnd),
                 WM_COMMAND,
@@ -4298,7 +4451,7 @@ unsafe extern "system" fn control_proc(
             );
             return 0;
         }
-        if class.eq_ignore_ascii_case("edit")
+        if is_edit
             && matches!(
                 message,
                 WM_SETTEXT | WM_SETFONT | WM_CHAR | EM_REPLACESEL | WM_PASTE | WM_CUT
@@ -4313,17 +4466,13 @@ unsafe extern "system" fn control_proc(
         if message == WM_MOUSEMOVE {
             let combo = GetPropW(hwnd, w!("OwnerCombo"));
             let mut target = hwnd;
-            if class.eq_ignore_ascii_case("edit") {
+            if is_edit {
                 let parent = GetParent(hwnd);
-                let mut parent_class = [0u16; 32];
-                let parent_len = GetClassNameW(parent, parent_class.as_mut_ptr(), 32);
-                if String::from_utf16_lossy(&parent_class[..parent_len.max(0) as usize])
-                    .eq_ignore_ascii_case("combobox")
-                {
+                if class_is(parent, "combobox") {
                     target = parent;
                 }
             }
-            if class.eq_ignore_ascii_case("combobox")
+            if eq_ascii_ci(class, "combobox")
                 || !combo.is_null()
                 || target != hwnd
                 || !GetPropW(hwnd, w!("MappingHint")).is_null()
@@ -4351,7 +4500,7 @@ unsafe extern "system" fn control_proc(
             let wheel = (wp >> 16) as u16 as i16 as i32;
             let modified = GetKeyState(0x11) < 0 || GetKeyState(0x10) < 0;
             if id == SEARCH_RESULTS
-                || (class.eq_ignore_ascii_case("listbox")
+                || (eq_ascii_ci(class, "listbox")
                     && GetPropW(hwnd, w!("OwnerCombo")).is_null())
             {
                 // Eat the message here. DefWindowProc forwards Ctrl/Shift or a zero
@@ -4362,7 +4511,7 @@ unsafe extern "system" fn control_proc(
                 return 0;
             }
             let owner = GetPropW(hwnd, w!("OwnerCombo"));
-            let combo = if class.eq_ignore_ascii_case("combobox") {
+            let combo = if eq_ascii_ci(class, "combobox") {
                 hwnd
             } else {
                 owner
@@ -4420,7 +4569,13 @@ unsafe extern "system" fn pane_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 DefWindowProcW(hwnd, message, wp, lp)
             }
             WM_VSCROLL => {
-                PostMessageW(root, WM_VSCROLL, wp, hwnd as isize);
+                // Handle thumb-tracking synchronously while the scrollbar modal loop is active
+                // so WM_VSCROLL messages never pile up and starve WM_PAINT.
+                if EDITOR.with(|slot| slot.try_borrow().is_ok()) {
+                    SendMessageW(root, WM_VSCROLL, wp, hwnd as isize);
+                } else {
+                    PostMessageW(root, WM_VSCROLL, wp, hwnd as isize);
+                }
                 0
             }
             WM_MOUSEWHEEL => {
@@ -4498,10 +4653,45 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         ScreenToClient(hwnd, &mut point);
                         GetClientRect(hwnd, &mut client);
                         if PtInRect(&client, point) != 0 {
-                            let delta = (wp >> 16) as u16 as i16 as i32;
+                            let mut delta = (wp >> 16) as u16 as i16 as i32;
+                            // Coalesce consecutive queued wheel events for the same pane.
+                            let mut next = MSG::default();
+                            while PeekMessageW(
+                                &mut next,
+                                null_mut(),
+                                WM_MOUSEWHEEL,
+                                WM_MOUSEWHEEL,
+                                PM_NOREMOVE,
+                            ) != 0
+                            {
+                                if !can_coalesce_wheel(hwnd, e, pane, &sidebar, &client, &next) {
+                                    break;
+                                }
+                                if PeekMessageW(
+                                    &mut next,
+                                    null_mut(),
+                                    WM_MOUSEWHEEL,
+                                    WM_MOUSEWHEEL,
+                                    PM_REMOVE,
+                                ) == 0
+                                {
+                                    break;
+                                }
+                                delta =
+                                    delta.saturating_add((next.wParam >> 16) as u16 as i16 as i32);
+                            }
                             let steps = wheel_steps(e.panes[pane], delta);
                             if steps != 0 {
+                                let before = e.scroll[pane];
                                 e.scroll_by(pane, u16::MAX, -steps * e.s(40))?;
+                                if e.scroll[pane] != before {
+                                    RedrawWindow(
+                                        e.panes[pane],
+                                        null(),
+                                        null_mut(),
+                                        RDW_UPDATENOW | RDW_ALLCHILDREN,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4713,9 +4903,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             0
         }
         WM_VSCROLL => {
+            let mut wp = wp;
+            if (wp & 0xffff) as i32 == SB_THUMBTRACK {
+                unsafe {
+                    let mut next = MSG::default();
+                    while PeekMessageW(&mut next, hwnd, WM_VSCROLL, WM_VSCROLL, PM_NOREMOVE) != 0
+                        && next.lParam == lp
+                        && (next.wParam & 0xffff) as i32 == SB_THUMBTRACK
+                    {
+                        if PeekMessageW(&mut next, hwnd, WM_VSCROLL, WM_VSCROLL, PM_REMOVE) == 0 {
+                            break;
+                        }
+                        wp = next.wParam;
+                    }
+                }
+            }
             with_editor(|e| {
                 let pane = usize::from(lp as HWND == e.panes[1]);
-                e.scroll_by(pane, (wp & 0xffff) as u16, wp as i32)
+                let before = e.scroll[pane];
+                e.scroll_by(pane, (wp & 0xffff) as u16, wp as i32)?;
+                if e.scroll[pane] != before {
+                    unsafe {
+                        RedrawWindow(
+                            e.panes[pane],
+                            null(),
+                            null_mut(),
+                            RDW_UPDATENOW | RDW_ALLCHILDREN,
+                        );
+                    }
+                }
+                Ok(())
             });
             0
         }
@@ -7112,5 +7329,133 @@ mod tests {
         let _dpi = crate::test_support::Dpi::new();
         run(&path).unwrap();
         controller.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "checks culling, wheel coalescing, synchronous thumb-track and focus preservation on the shortcuts tab"]
+    fn shortcuts_tab_culls_offscreen_rows_and_coalesces_scroll_bursts() {
+        let _dpi = crate::test_support::Dpi::new();
+        let _hooks = input::Hooks::escape_only().unwrap();
+        let (_reset, root, _edit) = search_editor(4, "settings-shortcuts-scroll-test");
+        let (pane, total_rows, initial_visible, first_combo, first_edit, initial_top, step) =
+            EDITOR.with_borrow(|slot| {
+                let e = slot.as_ref().unwrap();
+                for pane in e.panes {
+                    unsafe {
+                        SetWindowLongPtrW(pane, GWLP_WNDPROC, pane_proc as *const () as isize);
+                    }
+                }
+                let visible = e.rows.iter().filter(|r| !r.culled.get()).count();
+                let combo = e.rows[0].c(0);
+                let mut rect = RECT::default();
+                unsafe {
+                    GetWindowRect(combo, &mut rect);
+                    MapWindowPoints(null_mut(), e.panes[1], (&mut rect as *mut RECT).cast(), 2);
+                }
+                let mut info = COMBOBOXINFO {
+                    cbSize: size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    GetComboBoxInfo(combo, &mut info);
+                }
+                (
+                    e.panes[1],
+                    e.rows.len(),
+                    visible,
+                    combo,
+                    info.hwndItem,
+                    rect.top,
+                    e.s(40),
+                )
+            });
+        assert!(total_rows >= 30, "expected shortcuts tab to have many rows");
+        assert!(
+            initial_visible < total_rows / 2,
+            "shortcuts tab must cull offscreen rows (visible={initial_visible}, total={total_rows})"
+        );
+        // Queue a burst of 20 wheel notches and verify they coalesce to the exact target offset
+        // without repainting 20 times.
+        let mut pane_rect = RECT::default();
+        unsafe {
+            GetWindowRect(pane, &mut pane_rect);
+        }
+        let lp = ((((pane_rect.top + pane_rect.bottom) / 2) as u16 as usize) << 16
+            | (((pane_rect.left + pane_rect.right) / 2) as u16 as usize))
+            as isize;
+        let paints_before = unsafe { GetPropW(first_combo, w!("PaintCount")) as usize };
+        for _ in 0..20 {
+            unsafe {
+                PostMessageW(root, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, lp);
+            }
+        }
+        crate::test_support::pump();
+        let (scrolled, visible_after_burst, first_culled) = EDITOR.with_borrow(|slot| {
+            let e = slot.as_ref().unwrap();
+            (
+                e.scroll[1],
+                e.rows.iter().filter(|r| !r.culled.get()).count(),
+                e.rows[0].culled.get(),
+            )
+        });
+        assert_eq!(scrolled, 20 * step, "all 20 wheel steps must be applied");
+        assert!(first_culled, "offscreen first row must be culled");
+        assert!(
+            visible_after_burst < total_rows / 2,
+            "visible rows after burst={visible_after_burst}"
+        );
+        let paints_after = unsafe { GetPropW(first_combo, w!("PaintCount")) as usize };
+        assert!(
+            paints_after.saturating_sub(paints_before) <= 2,
+            "wheel burst should coalesce instead of repainting every notch (paints={})",
+            paints_after - paints_before
+        );
+        // Scroll back to top and verify the first row restores its exact position and visibility.
+        for _ in 0..20 {
+            unsafe {
+                PostMessageW(root, WM_MOUSEWHEEL, 120usize << 16, lp);
+            }
+        }
+        crate::test_support::pump();
+        let mut restored = RECT::default();
+        unsafe {
+            GetWindowRect(first_combo, &mut restored);
+            MapWindowPoints(null_mut(), pane, (&mut restored as *mut RECT).cast(), 2);
+        }
+        assert_eq!(restored.top, initial_top);
+        assert_ne!(
+            unsafe { GetWindowLongW(first_combo, GWL_STYLE) } as u32 & WS_VISIBLE,
+            0
+        );
+        // Focus inside a combo edit must survive scrolling that row offscreen.
+        unsafe {
+            SetFocus(first_edit);
+        }
+        assert_eq!(unsafe { GetFocus() }, first_edit);
+        with_editor(|e| e.scroll_by(1, u16::MAX, 1600));
+        assert_eq!(
+            unsafe { GetFocus() },
+            first_edit,
+            "scrolling a focused combo offscreen must preserve focus"
+        );
+        // Synchronous WM_VSCROLL on the pane updates immediately without waiting for queue drain.
+        unsafe {
+            SendMessageW(pane, WM_VSCROLL, SB_TOP as usize, 0);
+        }
+        assert_eq!(
+            EDITOR.with_borrow(|slot| slot.as_ref().unwrap().scroll[1]),
+            0
+        );
+        let started = Instant::now();
+        with_editor(|e| {
+            for n in 0..40 {
+                e.scroll_by(1, u16::MAX, if n < 20 { 120 } else { -120 })?;
+            }
+            Ok(())
+        });
+        println!(
+            "shortcuts tab scroll_avg_ms={:.3}",
+            started.elapsed().as_secs_f64() * 25.0
+        );
     }
 }
