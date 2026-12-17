@@ -98,9 +98,24 @@ fn opacity(age: Duration, style: &CastStyle) -> u8 {
     }
 }
 
+struct BadgeSlot {
+    background: Panel,
+    label: Label,
+    rounded: std::cell::Cell<Option<(i32, i32, i32)>>,
+}
+impl BadgeSlot {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            background: Panel::new()?,
+            label: Label::new()?,
+            rounded: std::cell::Cell::new(None),
+        })
+    }
+}
 struct Badge {
     background: Panel,
     label: Label,
+    rounded: std::cell::Cell<Option<(i32, i32, i32)>>,
     image: label_text::Image,
     padding: i32,
     /// Position, opacity and color last sent to the windows. A badge is static for its
@@ -108,16 +123,39 @@ struct Badge {
     drawn: std::cell::Cell<Option<(i32, i32, u8, u32)>>,
 }
 impl Badge {
-    fn new(text: &str, display: &Display, style: &CastStyle) -> Result<Self, String> {
+    fn from_slot(
+        slot: BadgeSlot,
+        text: &str,
+        display: &Display,
+        style: &CastStyle,
+    ) -> Result<Self, String> {
         let padding = (8 * display.dpi / 96).max(1);
         let width = (display.work.width - 4 * padding).clamp(1, 600 * display.dpi / 96);
         Ok(Self {
-            background: Panel::new()?,
-            label: Label::new()?,
+            background: slot.background,
+            label: slot.label,
+            rounded: slot.rounded,
             image: label_text::annotation(text, width, display.dpi, style)?,
             padding,
             drawn: std::cell::Cell::new(None),
         })
+    }
+    fn update(&mut self, text: &str, display: &Display, style: &CastStyle) -> Result<(), String> {
+        let padding = (8 * display.dpi / 96).max(1);
+        let width = (display.work.width - 4 * padding).clamp(1, 600 * display.dpi / 96);
+        self.image = label_text::annotation(text, width, display.dpi, style)?;
+        self.padding = padding;
+        self.drawn.set(None);
+        Ok(())
+    }
+    fn into_slot(self) -> BadgeSlot {
+        self.background.hide();
+        self.label.hide();
+        BadgeSlot {
+            background: self.background,
+            label: self.label,
+            rounded: self.rounded,
+        }
     }
     fn height(&self) -> i32 {
         self.image.height + 2 * self.padding
@@ -141,12 +179,14 @@ impl Badge {
         let x = x.clamp(area.x, (area.x + area.width - width).max(area.x));
         let y = y.clamp(area.y, (area.y + area.height - height).max(area.y));
         let state = (x, y, alpha, style.background);
+        let uploaded = self.drawn.get().is_some();
         if self.drawn.get() == Some(state) {
             return Ok(());
         }
-        if self.drawn.get().is_none() {
-            // The size never changes after creation; the region is set once.
+        let shape = (width, height, self.padding * 2);
+        if self.rounded.get() != Some(shape) {
             self.background.round(width, height, self.padding * 2)?;
+            self.rounded.set(Some(shape));
         }
         self.background.style(style.background, alpha);
         self.background.show(Rect {
@@ -155,8 +195,13 @@ impl Badge {
             width,
             height,
         });
-        self.label
-            .image(&self.image, x + self.padding, y + self.padding, alpha)?;
+        if uploaded {
+            self.label
+                .reposition(x + self.padding, y + self.padding, alpha)?;
+        } else {
+            self.label
+                .image(&self.image, x + self.padding, y + self.padding, alpha)?;
+        }
         self.drawn.set(Some(state));
         Ok(())
     }
@@ -170,6 +215,7 @@ struct Entry {
 }
 pub struct Visuals {
     keys: VecDeque<Entry>,
+    pool: Vec<BadgeSlot>,
     mouse: crate::mouse_cast::MouseVisuals,
     preview_step: usize,
     display: Option<Display>,
@@ -180,6 +226,7 @@ impl Visuals {
     pub fn new() -> Self {
         Self {
             keys: VecDeque::new(),
+            pool: Vec::new(),
             mouse: crate::mouse_cast::MouseVisuals::new(),
             preview_step: 0,
             display: None,
@@ -187,14 +234,27 @@ impl Visuals {
             epoch: desktop::display_epoch(),
         }
     }
+    fn recycle(&mut self, entry: Entry, limit: usize) {
+        let slot = entry.badge.into_slot();
+        if self.pool.len() < limit {
+            self.pool.push(slot);
+        }
+    }
+    fn recycle_all(&mut self, limit: usize) {
+        while let Some(entry) = self.keys.pop_front() {
+            self.recycle(entry, limit);
+        }
+    }
     pub fn clear(&mut self) {
         self.keys.clear();
+        self.pool.clear();
         self.mouse.clear();
         self.display = None;
         self.next = None;
     }
     pub fn clear_keys(&mut self) {
         self.keys.clear();
+        self.pool.clear();
         self.next = None;
     }
     pub fn clear_mouse(&mut self) {
@@ -219,35 +279,46 @@ impl Visuals {
     pub fn key(&mut self, text: String, point: POINT, cfg: &Config) -> Result<(), String> {
         let now = Instant::now();
         let display = desktop::screen(point, 0)?;
+        let pool_limit = cfg.keycast.history.max(1);
         if self
             .display
             .as_ref()
             .is_some_and(|d| d.number != display.number || d.dpi != display.dpi)
         {
-            self.keys.clear();
+            self.recycle_all(pool_limit);
         }
         self.display = Some(display.clone());
-        let count = if self.keys.back().is_some_and(|e| {
-            e.text == text && opacity(now.saturating_duration_since(e.started), &cfg.keycast) > 0
-        }) {
-            self.keys.pop_back().unwrap().count.saturating_add(1)
+        if let Some(last) = self.keys.back_mut()
+            && last.text == text
+            && opacity(now.saturating_duration_since(last.started), &cfg.keycast) > 0
+        {
+            let count = last.count.saturating_add(1);
+            let caption = format!("{text} ×{count}");
+            last.badge.update(&caption, &display, &cfg.keycast)?;
+            last.count = count;
+            last.started = now;
+            return self.tick(cfg);
+        }
+        let slot = if self.keys.len() >= cfg.keycast.history
+            && let Some(oldest) = self.keys.pop_front()
+        {
+            oldest.badge.into_slot()
+        } else if let Some(slot) = self.pool.pop() {
+            slot
         } else {
-            1
+            BadgeSlot::new()?
         };
-        let caption = if count > 1 {
-            format!("{text} ×{count}")
-        } else {
-            text.clone()
-        };
-        let badge = Badge::new(&caption, &display, &cfg.keycast)?;
+        let badge = Badge::from_slot(slot, &text, &display, &cfg.keycast)?;
         self.keys.push_back(Entry {
             text,
-            count,
+            count: 1,
             started: now,
             badge,
         });
         while self.keys.len() > cfg.keycast.history {
-            self.keys.pop_front();
+            if let Some(oldest) = self.keys.pop_front() {
+                self.recycle(oldest, pool_limit);
+            }
         }
         self.tick(cfg)
     }
@@ -288,13 +359,21 @@ impl Visuals {
                     .as_ref()
                     .is_ok_and(|new| new.work == d.work && new.dpi == d.dpi)
                 {
-                    self.keys.clear();
+                    self.recycle_all(cfg.keycast.history.max(1));
                 }
             }
         }
         let now = Instant::now();
-        self.keys
-            .retain(|e| opacity(now.saturating_duration_since(e.started), &cfg.keycast) > 0);
+        let pool_limit = cfg.keycast.history.max(1);
+        let mut kept = VecDeque::with_capacity(self.keys.len());
+        while let Some(entry) = self.keys.pop_front() {
+            if opacity(now.saturating_duration_since(entry.started), &cfg.keycast) > 0 {
+                kept.push_back(entry);
+            } else {
+                self.recycle(entry, pool_limit);
+            }
+        }
+        self.keys = kept;
         if let Some(display) = &self.display {
             let margin = 16 * display.dpi / 96;
             let bottom = cfg.keycast.position.starts_with("bottom");

@@ -351,9 +351,12 @@ impl Panel {
     }
     pub(crate) fn style(&self, color: u32, alpha: u8) {
         unsafe {
-            SetWindowLongPtrW(self.0, GWLP_USERDATA, color as isize);
+            let previous = GetWindowLongPtrW(self.0, GWLP_USERDATA) as u32;
             SetLayeredWindowAttributes(self.0, 0, alpha, LWA_ALPHA);
-            InvalidateRect(self.0, null(), 0);
+            if previous != color || self.1.get().is_none() {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, color as isize);
+                InvalidateRect(self.0, null(), 0);
+            }
         }
     }
     pub(crate) fn show(&self, rect: Rect) {
@@ -1007,6 +1010,35 @@ impl Label {
         } else {
             self.panel.1.set(Some(size));
         }
+        Ok(())
+    }
+    pub(crate) fn reposition(&self, x: i32, y: i32, alpha: u8) -> Result<(), String> {
+        let Some(mut size) = self.panel.1.get() else {
+            return Ok(());
+        };
+        size.x = x;
+        size.y = y;
+        unsafe {
+            let position = POINT { x, y };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            check(UpdateLayeredWindow(
+                self.panel.0,
+                null_mut(),
+                &position,
+                null(),
+                null_mut(),
+                null(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            ))?;
+        }
+        self.panel.1.set(Some(size));
         Ok(())
     }
 }
