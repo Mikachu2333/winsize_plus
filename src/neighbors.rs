@@ -56,6 +56,7 @@ fn visible_segments(
     span: (i64, i64),
 ) -> Vec<(i64, i64)> {
     let mut spans = vec![span];
+    let mut next = Vec::new();
     for (target, far_edge) in [(before, true), (after, false)] {
         let r = axis_rect(windows[target].rect, axis);
         let sample = if far_edge { r.1 - 1 } else { r.0 };
@@ -67,23 +68,23 @@ fn visible_segments(
             if sample < b.0 || sample >= b.1 {
                 continue;
             }
-            spans = spans
-                .into_iter()
-                .flat_map(|(a, z)| {
-                    let mut result = Vec::new();
-                    if b.3 <= a || b.2 >= z {
-                        result.push((a, z));
-                    } else {
-                        if a < b.2 {
-                            result.push((a, b.2));
-                        }
-                        if z > b.3 {
-                            result.push((b.3, z));
-                        }
+            next.clear();
+            for &(a, z) in &spans {
+                if b.3 <= a || b.2 >= z {
+                    next.push((a, z));
+                } else {
+                    if a < b.2 {
+                        next.push((a, b.2));
                     }
-                    result
-                })
-                .collect();
+                    if z > b.3 {
+                        next.push((b.3, z));
+                    }
+                }
+            }
+            std::mem::swap(&mut spans, &mut next);
+            if spans.is_empty() {
+                return spans;
+            }
         }
     }
     spans
@@ -196,20 +197,26 @@ fn snapshot(cfg: &Config) -> Result<Vec<Window>, String> {
     unsafe {
         desktop::check(EnumWindows(Some(collect), from_mut(&mut handles) as isize))?;
     }
+    let current_pid = unsafe { GetCurrentProcessId() };
     let mut result = Vec::new();
     for hwnd in handles {
         // SAFETY: window queries validate foreign handles; only copied geometry leaves this loop.
         unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            let mut cloaked = 0u32;
-            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, from_mut(&mut cloaked).cast(), 4);
+            // Check cheap local USER32 filters before issuing cross-process DWM IPCs.
             if IsWindowVisible(hwnd) == 0
                 || IsIconic(hwnd) != 0
-                || cloaked != 0
-                || pid == GetCurrentProcessId()
                 || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0
             {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == current_pid {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, from_mut(&mut cloaked).cast(), 4);
+            if cloaked != 0 {
                 continue;
             }
             let Ok((_, rect)) = desktop::bounds(hwnd) else {
@@ -226,7 +233,7 @@ fn snapshot(cfg: &Config) -> Result<Vec<Window>, String> {
             };
             let movable = IsZoomed(hwnd) == 0
                 && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0
-                && desktop::allowed(hwnd, &cfg.exclusions);
+                && desktop::allowed_uncloaked(hwnd, &cfg.exclusions);
             result.push(Window {
                 hwnd,
                 rect,
@@ -237,8 +244,11 @@ fn snapshot(cfg: &Config) -> Result<Vec<Window>, String> {
     }
     Ok(result)
 }
+fn radius_for_dpi(dpi: i32) -> i64 {
+    i64::from((6 * dpi / 96).max(5))
+}
 fn radius(point: POINT) -> i64 {
-    desktop::screen(point, 0).map_or(6, |d| i64::from((6 * d.dpi / 96).max(5)))
+    desktop::screen(point, 0).map_or(6, |d| radius_for_dpi(d.dpi))
 }
 
 #[derive(Default)]
@@ -265,7 +275,7 @@ impl Hint {
         }
         if self
             .refreshed
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
         {
             self.refreshed = Some(Instant::now());
             match snapshot(cfg) {
@@ -284,12 +294,12 @@ impl Hint {
                 }
             }
         }
-        let Some(seed) = hit(&self.links, point, radius(point), None) else {
+        let dpi = desktop::screen(point, 0).map_or(96, |d| d.dpi);
+        let Some(seed) = hit(&self.links, point, radius_for_dpi(dpi), None) else {
             self.show(&[])?;
             crate::input::edge_cursor(None);
             return Ok(());
         };
-        let dpi = desktop::screen(point, 0).map_or(96, |d| d.dpi);
         let seam = ((4 * dpi + 48) / 96).max(2);
         let half_seam = seam / 2;
         let stroke = ((2 * dpi + 48) / 96).max(1);

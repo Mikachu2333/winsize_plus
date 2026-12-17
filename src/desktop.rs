@@ -382,7 +382,7 @@ pub fn identity(hwnd: HWND) -> Identity {
         title: title(hwnd),
     }
 }
-fn eligible_class(hwnd: HWND) -> Option<String> {
+fn eligible_class(hwnd: HWND, check_cloaked: bool) -> Option<String> {
     unsafe {
         if hwnd.is_null()
             || IsWindowVisible(hwnd) == 0
@@ -390,23 +390,33 @@ fn eligible_class(hwnd: HWND) -> Option<String> {
             || hwnd == GetDesktopWindow()
             || hwnd == GetShellWindow()
             || pid(hwnd) == std::process::id()
-            // Settings run in a separate process; owned native dialogs share its root owner.
-            || crate::identity::settings_class(&class(GetAncestor(hwnd, GA_ROOTOWNER)))
-        {
-            return None;
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED as u32,
-            from_mut(&mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        ) >= 0
-            && cloaked != 0
         {
             return None;
         }
         let window_class = class(hwnd);
+        let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        let owner_is_settings = if root_owner == hwnd {
+            crate::identity::settings_class(&window_class)
+        } else {
+            crate::identity::settings_class(&class(root_owner))
+        };
+        // Settings run in a separate process; owned native dialogs share its root owner.
+        if owner_is_settings {
+            return None;
+        }
+        if check_cloaked {
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                from_mut(&mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) >= 0
+                && cloaked != 0
+            {
+                return None;
+            }
+        }
         if matches!(
             window_class.as_str(),
             "Progman"
@@ -423,10 +433,16 @@ fn eligible_class(hwnd: HWND) -> Option<String> {
     }
 }
 fn eligible(hwnd: HWND) -> bool {
-    eligible_class(hwnd).is_some()
+    eligible_class(hwnd, true).is_some()
 }
 pub fn allowed(hwnd: HWND, exclusions: &[Identity]) -> bool {
-    let Some(window_class) = eligible_class(hwnd) else {
+    allowed_checked(hwnd, exclusions, true)
+}
+pub(crate) fn allowed_uncloaked(hwnd: HWND, exclusions: &[Identity]) -> bool {
+    allowed_checked(hwnd, exclusions, false)
+}
+fn allowed_checked(hwnd: HWND, exclusions: &[Identity], check_cloaked: bool) -> bool {
+    let Some(window_class) = eligible_class(hwnd, check_cloaked) else {
         return false;
     };
     if !crate::security::can_control_window(hwnd) {
@@ -467,7 +483,7 @@ fn excluded_or_unknown(id: &Identity, exclusions: &[Identity]) -> bool {
         .any(|rule| rule.matches_or_unknown(&id.name, &id.class, &id.title))
 }
 fn matches(hwnd: HWND, selector: &Selector) -> bool {
-    let Some(window_class) = eligible_class(hwnd) else {
+    let Some(window_class) = eligible_class(hwnd, true) else {
         return false;
     };
     selector
