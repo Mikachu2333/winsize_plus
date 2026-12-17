@@ -241,15 +241,11 @@ impl TextLayout {
             width: 0,
             height: 0,
         };
-        let mut line = Line {
-            runs: Vec::new(),
-            width: 0,
-        };
         let mut previous = null_mut();
         let mut descent = 0;
         let text = text.replace('\r', "");
-        let tabbed_lines: Vec<_> = text.split('\n').map(|line| line.contains('\t')).collect();
-        let mut line_number = 0;
+        let max_width = max_width.max(1);
+        let single_font = layout.fonts.0.len() == 1;
         let mut gap = 1;
         // SAFETY: the owned fonts and UTF-16 buffers remain alive during synchronous GDI calls.
         unsafe {
@@ -271,98 +267,203 @@ impl TextLayout {
                 descent = descent.max(metrics.tmDescent + metrics.tmExternalLeading);
             }
             layout.line_height = layout.line_height.max(layout.baseline + descent);
-            for ch in text.chars() {
-                if ch == '\n' {
-                    layout.lines.push(line);
-                    line = Line {
-                        runs: Vec::new(),
-                        width: 0,
-                    };
-                    line_number += 1;
-                    continue;
-                }
-                if ch == '\t' {
-                    line.runs.push(Run {
-                        font: 0,
-                        text: vec![9],
-                        width: 0,
-                    });
-                    continue;
-                }
-                let mut units = [0u16; 2];
-                let units = ch.encode_utf16(&mut units);
-                let mut selected = layout.fonts.0.len() - 1;
-                // GetGlyphIndicesW only decodes BMP code units; surrogate pairs always report
-                // missing, so skip probing and let GDI font linking handle non-BMP characters.
-                if units.len() == 1 {
-                    for (index, font) in layout.fonts.0.iter().enumerate() {
-                        SelectObject(dc, font.0);
-                        let mut glyph = 0u16;
-                        if GetGlyphIndicesW(
-                            dc,
-                            units.as_ptr(),
-                            1,
-                            &mut glyph,
-                            GGI_MARK_NONEXISTING_GLYPHS,
-                        ) != GDI_ERROR as u32
-                            && glyph != 0xffff
-                        {
-                            selected = index;
-                            break;
-                        }
+            let mut active_font = layout.fonts.0.len() - 1;
+            unsafe fn select_font(dc: HDC, fonts: &[Font], active: &mut usize, index: usize) {
+                if *active != index {
+                    unsafe {
+                        SelectObject(dc, fonts[index].0);
                     }
+                    *active = index;
                 }
-                SelectObject(dc, layout.fonts.0[selected].0);
-                let mut size = SIZE::default();
-                GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
-                if !tabbed_lines[line_number]
-                    && line.width > 0
-                    && line.width + size.cx > max_width.max(1)
-                {
-                    layout.lines.push(line);
-                    line = Line {
-                        runs: Vec::new(),
-                        width: 0,
-                    };
-                }
-                if let Some(run) = line
-                    .runs
-                    .last_mut()
-                    .filter(|run| run.font == selected && !run.is_tab())
-                {
-                    run.text.extend_from_slice(units);
-                    run.width += size.cx;
-                } else {
-                    line.runs.push(Run {
-                        font: selected,
-                        text: units.to_vec(),
-                        width: size.cx,
-                    });
-                }
-                line.width += size.cx;
             }
-            SelectObject(dc, previous);
-            ReleaseDC(null_mut(), dc);
-        }
-        layout.lines.push(line);
-        // Measure complete runs using the same shaping/kerning as TextOutW.
-        unsafe {
-            let dc = GetDC(null_mut());
-            if dc.is_null() {
-                return Err(err());
+            unsafe fn measure_run(
+                dc: HDC,
+                fonts: &[Font],
+                active: &mut usize,
+                font_index: usize,
+                units: &[u16],
+            ) -> i32 {
+                if units.is_empty() {
+                    return 0;
+                }
+                unsafe {
+                    select_font(dc, fonts, active, font_index);
+                    let mut size = SIZE::default();
+                    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+                    size.cx
+                }
             }
-            let old = SelectObject(dc, layout.fonts.0[0].0);
-            for line in &mut layout.lines {
-                line.width = 0;
-                for run in &mut line.runs {
-                    if run.is_tab() {
+            for raw_line in text.split('\n') {
+                let tabbed = raw_line.contains('\t');
+                if single_font {
+                    if raw_line.is_empty() {
+                        layout.lines.push(Line {
+                            runs: Vec::new(),
+                            width: 0,
+                        });
                         continue;
                     }
-                    SelectObject(dc, layout.fonts.0[run.font].0);
-                    let mut size = SIZE::default();
-                    GetTextExtentPoint32W(dc, run.text.as_ptr(), run.text.len() as i32, &mut size);
-                    run.width = size.cx;
-                    line.width += size.cx;
+                    if tabbed {
+                        let mut runs = Vec::new();
+                        let mut line_width = 0;
+                        let mut first = true;
+                        for cell in raw_line.split('\t') {
+                            if !first {
+                                runs.push(Run {
+                                    font: 0,
+                                    text: vec![9],
+                                    width: 0,
+                                });
+                            }
+                            first = false;
+                            if !cell.is_empty() {
+                                let units: Vec<u16> = cell.encode_utf16().collect();
+                                let width =
+                                    measure_run(dc, &layout.fonts.0, &mut active_font, 0, &units);
+                                line_width += width;
+                                runs.push(Run {
+                                    font: 0,
+                                    text: units,
+                                    width,
+                                });
+                            }
+                        }
+                        layout.lines.push(Line {
+                            runs,
+                            width: line_width,
+                        });
+                        continue;
+                    }
+                    let units: Vec<u16> = raw_line.encode_utf16().collect();
+                    let full_width = measure_run(dc, &layout.fonts.0, &mut active_font, 0, &units);
+                    if full_width <= max_width {
+                        layout.lines.push(Line {
+                            runs: vec![Run {
+                                font: 0,
+                                text: units,
+                                width: full_width,
+                            }],
+                            width: full_width,
+                        });
+                        continue;
+                    }
+                    let mut line_units = Vec::new();
+                    let mut line_width = 0;
+                    for ch in raw_line.chars() {
+                        let mut buf = [0u16; 2];
+                        let ch_units = ch.encode_utf16(&mut buf);
+                        let w = measure_run(dc, &layout.fonts.0, &mut active_font, 0, ch_units);
+                        if line_width > 0 && line_width + w > max_width {
+                            let measured =
+                                measure_run(dc, &layout.fonts.0, &mut active_font, 0, &line_units);
+                            layout.lines.push(Line {
+                                runs: vec![Run {
+                                    font: 0,
+                                    text: std::mem::take(&mut line_units),
+                                    width: measured,
+                                }],
+                                width: measured,
+                            });
+                            line_width = 0;
+                        }
+                        line_units.extend_from_slice(ch_units);
+                        line_width += w;
+                    }
+                    let measured =
+                        measure_run(dc, &layout.fonts.0, &mut active_font, 0, &line_units);
+                    let runs = if line_units.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Run {
+                            font: 0,
+                            text: line_units,
+                            width: measured,
+                        }]
+                    };
+                    layout.lines.push(Line {
+                        runs,
+                        width: measured,
+                    });
+                    continue;
+                }
+                let mut line = Line {
+                    runs: Vec::new(),
+                    width: 0,
+                };
+                for ch in raw_line.chars() {
+                    if ch == '\t' {
+                        line.runs.push(Run {
+                            font: 0,
+                            text: vec![9],
+                            width: 0,
+                        });
+                        continue;
+                    }
+                    let mut units = [0u16; 2];
+                    let units = ch.encode_utf16(&mut units);
+                    let mut selected = layout.fonts.0.len() - 1;
+                    // GetGlyphIndicesW only decodes BMP code units; surrogate pairs always report
+                    // missing, so skip probing and let GDI font linking handle non-BMP characters.
+                    if units.len() == 1 {
+                        for index in 0..layout.fonts.0.len() {
+                            select_font(dc, &layout.fonts.0, &mut active_font, index);
+                            let mut glyph = 0u16;
+                            if GetGlyphIndicesW(
+                                dc,
+                                units.as_ptr(),
+                                1,
+                                &mut glyph,
+                                GGI_MARK_NONEXISTING_GLYPHS,
+                            ) != GDI_ERROR as u32
+                                && glyph != 0xffff
+                            {
+                                selected = index;
+                                break;
+                            }
+                        }
+                    }
+                    let ch_width = if tabbed {
+                        0
+                    } else {
+                        measure_run(dc, &layout.fonts.0, &mut active_font, selected, units)
+                    };
+                    if !tabbed && line.width > 0 && line.width + ch_width > max_width {
+                        layout.lines.push(line);
+                        line = Line {
+                            runs: Vec::new(),
+                            width: 0,
+                        };
+                    }
+                    if let Some(run) = line
+                        .runs
+                        .last_mut()
+                        .filter(|run| run.font == selected && !run.is_tab())
+                    {
+                        run.text.extend_from_slice(units);
+                        run.width += ch_width;
+                    } else {
+                        line.runs.push(Run {
+                            font: selected,
+                            text: units.to_vec(),
+                            width: ch_width,
+                        });
+                    }
+                    line.width += ch_width;
+                }
+                layout.lines.push(line);
+            }
+            // Measure complete runs using the same shaping/kerning as TextOutW.
+            if !single_font {
+                for line in &mut layout.lines {
+                    line.width = 0;
+                    for run in &mut line.runs {
+                        if run.is_tab() {
+                            continue;
+                        }
+                        run.width =
+                            measure_run(dc, &layout.fonts.0, &mut active_font, run.font, &run.text);
+                        line.width += run.width;
+                    }
                 }
             }
             // Each consecutive group of tabbed lines is a table. Measure columns independently,
@@ -416,7 +517,18 @@ impl TextLayout {
             }
             // Very wide tables must remain readable on small screens: wrap their text and
             // reduce tab padding on overflow, instead of clipping the region names.
-            let max_width = max_width.max(1);
+            unsafe fn finalize_last_run(
+                dc: HDC,
+                fonts: &[Font],
+                active: &mut usize,
+                line: &mut Line,
+            ) {
+                if let Some(prev) = line.runs.last_mut().filter(|prev| !prev.is_tab()) {
+                    let exact = unsafe { measure_run(dc, fonts, active, prev.font, &prev.text) };
+                    line.width += exact - prev.width;
+                    prev.width = exact;
+                }
+            }
             let mut wrapped = Vec::new();
             for line in std::mem::take(&mut layout.lines) {
                 if line.width <= max_width || !line.runs.iter().any(Run::is_tab) {
@@ -443,28 +555,31 @@ impl TextLayout {
                             .filter(|prev| prev.font == run.font && !prev.is_tab())
                         {
                             prev.text.extend_from_slice(&run.text);
-                            SelectObject(dc, layout.fonts.0[run.font].0);
-                            let mut size = SIZE::default();
-                            GetTextExtentPoint32W(
+                            let exact = measure_run(
                                 dc,
-                                prev.text.as_ptr(),
-                                prev.text.len() as i32,
-                                &mut size,
+                                &layout.fonts.0,
+                                &mut active_font,
+                                run.font,
+                                &prev.text,
                             );
-                            current.width += size.cx - prev.width - run.width;
-                            prev.width = size.cx;
+                            current.width += exact - prev.width - run.width;
+                            prev.width = exact;
                         } else {
                             current.runs.push(run);
                         }
                         continue;
                     }
-                    SelectObject(dc, layout.fonts.0[run.font].0);
                     let decoded = String::from_utf16_lossy(&run.text);
+                    let mut dirty = false;
                     for cluster in wrap_clusters(&decoded) {
                         let units: Vec<u16> = cluster.encode_utf16().collect();
-                        let mut size = SIZE::default();
-                        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
-                        if current.width > 0 && current.width + size.cx > max_width {
+                        let cluster_width =
+                            measure_run(dc, &layout.fonts.0, &mut active_font, run.font, &units);
+                        if current.width > 0 && current.width + cluster_width > max_width {
+                            if dirty {
+                                finalize_last_run(dc, &layout.fonts.0, &mut active_font, &mut current);
+                                dirty = false;
+                            }
                             wrapped.push(current);
                             current = Line {
                                 runs: Vec::new(),
@@ -477,29 +592,26 @@ impl TextLayout {
                             .filter(|prev| prev.font == run.font && !prev.is_tab())
                         {
                             prev.text.extend_from_slice(&units);
-                            let mut full = SIZE::default();
-                            GetTextExtentPoint32W(
-                                dc,
-                                prev.text.as_ptr(),
-                                prev.text.len() as i32,
-                                &mut full,
-                            );
-                            current.width += full.cx - prev.width;
-                            prev.width = full.cx;
+                            prev.width += cluster_width;
+                            current.width += cluster_width;
+                            dirty = true;
                         } else {
                             current.runs.push(Run {
                                 font: run.font,
                                 text: units,
-                                width: size.cx,
+                                width: cluster_width,
                             });
-                            current.width += size.cx;
+                            current.width += cluster_width;
                         }
+                    }
+                    if dirty {
+                        finalize_last_run(dc, &layout.fonts.0, &mut active_font, &mut current);
                     }
                 }
                 wrapped.push(current);
             }
             layout.lines = wrapped;
-            SelectObject(dc, old);
+            SelectObject(dc, previous);
             ReleaseDC(null_mut(), dc);
         }
         layout.width = layout
