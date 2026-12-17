@@ -699,7 +699,7 @@ mod tests {
         assert!(crate::config::requested_elevation(&path).is_err());
         assert!(crate::config::load_snapshot(&path, None).is_err());
         let mut draft = original.parse::<toml_edit::DocumentMut>().unwrap();
-        draft["general"]["preview"] = toml_edit::value(false);
+        draft["general"]["preview_mode"] = toml_edit::value("off");
         assert!(crate::config::save_settings(&path, original, &draft).is_err());
         assert!(open(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());

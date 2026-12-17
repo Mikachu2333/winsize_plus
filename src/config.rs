@@ -3083,7 +3083,7 @@ My = "Center"
             original.replace("\r\n", "\n")
         );
         let mut draft = loaded.document;
-        draft["general"]["preview"] = value(false);
+        draft["general"]["preview_mode"] = value("off");
         let saved = save_settings(&path, &original, &draft).unwrap();
         assert!(saved.contains("# 保留用户说明"));
         assert!(saved.contains("'before\tafter'"));

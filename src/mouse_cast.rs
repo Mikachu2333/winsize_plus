@@ -593,64 +593,6 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "exports the actual compact shape pixels over light and dark backgrounds"]
-    fn capture_mouse_palettes() {
-        let width = 400i32;
-        let height = 160i32;
-        let mut canvas = vec![0u32; (width * height) as usize];
-        for (row, dark) in [false, true].into_iter().enumerate() {
-            let background = if dark { 0x202020 } else { 0xfafafa };
-            for y in row * 80..(row + 1) * 80 {
-                for x in 0..width as usize {
-                    canvas[y * width as usize + x] = background;
-                }
-            }
-            for (col, shape) in [
-                Shape::Left,
-                Shape::Right,
-                Shape::Middle,
-                Shape::Up,
-                Shape::Down,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let rgb = visible_color(crate::colors::accent(), shape, dark, 160);
-                let bitmap = pixels(shape, 14, rgb);
-                for y in 0..30 {
-                    for x in 0..30 {
-                        let pixel = bitmap[y * 30 + x];
-                        let alpha = pixel >> 24;
-                        let channel = |shift: u32| {
-                            let foreground = (pixel >> shift) & 255;
-                            let base = (background >> shift) & 255;
-                            (foreground * 160 / 255 + base * (255 - alpha * 160 / 255) / 255)
-                                .min(255)
-                        };
-                        canvas[(row * 80 + 25 + y) * width as usize + col * 80 + 25 + x] =
-                            channel(0) | (channel(8) << 8) | (channel(16) << 16);
-                    }
-                }
-            }
-        }
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"BM");
-        bytes.extend_from_slice(&(54 + width * height * 4).to_le_bytes());
-        bytes.extend_from_slice(&[0; 4]);
-        bytes.extend_from_slice(&54u32.to_le_bytes());
-        bytes.extend_from_slice(&40u32.to_le_bytes());
-        bytes.extend_from_slice(&width.to_le_bytes());
-        bytes.extend_from_slice(&(-height).to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&32u16.to_le_bytes());
-        bytes.extend_from_slice(&[0; 24]);
-        for pixel in canvas {
-            bytes.extend_from_slice(&pixel.to_le_bytes());
-        }
-        std::fs::create_dir_all("target").unwrap();
-        std::fs::write("target/mouse-cast-palettes.bmp", bytes).unwrap();
-    }
-    #[test]
     fn held_buttons_and_repeated_scroll_do_not_restart_the_fade() {
         let start = Instant::now();
         let mut hold = Envelope::new(start);

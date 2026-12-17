@@ -367,57 +367,6 @@ mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     #[test]
-    #[ignore = "measures real mouse rendering CPU and latency for three seconds"]
-    fn mouse_rendering_cost() {
-        let _dpi = crate::test_support::Dpi::new();
-        let _overlay = crate::overlay::Overlay::new().unwrap();
-        let cfg = crate::test_support::cfg();
-        let p = desktop::cursor().unwrap();
-        let mut visuals = Visuals::new();
-        let cpu = || unsafe {
-            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-            let mut times = [FILETIME::default(); 4];
-            let [create, exit, kernel, user] = &mut times;
-            assert_ne!(
-                GetProcessTimes(GetCurrentProcess(), create, exit, kernel, user),
-                0
-            );
-            let value = |v: FILETIME| {
-                ((u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime)) as f64 / 10000.0
-            };
-            value(times[2]) + value(times[3])
-        };
-        let start = Instant::now();
-        visuals.mouse(8, 0, p, &cfg).unwrap();
-        let cold = start.elapsed();
-        let cpu_before = cpu();
-        let began = Instant::now();
-        let mut costs = Vec::new();
-        for n in 0..360 {
-            let start = Instant::now();
-            visuals.mouse(8, 0, p, &cfg).unwrap();
-            costs.push(start.elapsed().as_micros());
-            if n % 2 == 0 {
-                visuals.tick(&cfg).unwrap();
-                crate::test_support::pump();
-            }
-            let deadline = began + Duration::from_micros((n + 1) * 8333);
-            if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
-        }
-        costs.sort();
-        println!(
-            "cold_us={} warm_p50_us={} warm_p95_us={} cpu_ms={:.2} wall_ms={}",
-            cold.as_micros(),
-            costs[180],
-            costs[342],
-            cpu() - cpu_before,
-            began.elapsed().as_millis()
-        );
-        visuals.clear();
-    }
-    #[test]
     fn combinations_keep_modifiers_and_special_keys() {
         assert_eq!(
             key_caption(13, CTRL | SHIFT).as_deref(),

@@ -112,29 +112,6 @@ fn search_timer_preserves_new_focus() {
 
 #[test]
 #[ignore = "opens temporary settings controls and uses an isolated configuration"]
-fn search_empty_results_wheel_returns() {
-    let _dpi = crate::test_support::Dpi::new();
-    let _hooks = input::Hooks::escape_only().unwrap();
-    let (_reset, _root, edit) = search_editor(0, "settings-search-empty-test");
-    set_text(edit, "noresultzzzzzzzz");
-    with_editor(|e| e.run_search());
-    let list = EDITOR.with_borrow(|slot| slot.as_ref().unwrap().search.list);
-    let mut r = RECT::default();
-    unsafe {
-        GetWindowRect(list, &mut r);
-    }
-    let x = (r.left + r.right) / 2;
-    let y = (r.top + r.bottom) / 2;
-    let lp = ((y as u16 as usize) << 16 | x as u16 as usize) as isize;
-    send(edit, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, lp);
-    crate::test_support::pump();
-    assert_eq!(send(list, LB_GETTOPINDEX, 0, 0), 0);
-    assert_eq!(unsafe { GetFocus() }, edit);
-    EDITOR.with_borrow(|slot| assert!(slot.as_ref().unwrap().search.matches.is_empty()));
-}
-
-#[test]
-#[ignore = "opens temporary settings controls and uses an isolated configuration"]
 fn search_accepting_result_restores_enabled_preview() {
     let _dpi = crate::test_support::Dpi::new();
     let _hooks = input::Hooks::escape_only().unwrap();

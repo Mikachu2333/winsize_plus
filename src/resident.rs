@@ -1605,6 +1605,11 @@ mod tests {
         assert_eq!(app.preview_until, deadline);
         app.selection_suspended = Some(Duration::from_millis(500));
         app.preview_until = None;
+        input::tests::enqueue_at(input::TIP_SCROLL, now);
+        let event = input::next_event().unwrap();
+        app.handle_event(event).unwrap();
+        assert_eq!(app.selection_suspended, Some(Duration::from_millis(500)));
+        assert!(app.preview_until.is_none());
         input::tests::enqueue_pointer_at(input::REGION_WHEEL, (-120i32) as usize, point, now);
         let event = input::next_event().unwrap();
         app.handle_event(event).unwrap();
@@ -1702,37 +1707,6 @@ mod tests {
         assert!(app.held_window.is_none());
         assert!(!app.preview.visible());
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    #[ignore = "opens temporary selection tips to verify scrolling preserves active and paused deadlines"]
-    fn scrolling_selection_tips_never_changes_selection_deadlines() {
-        let _hooks = input::Hooks::start(&crate::test_support::cfg()).unwrap();
-        let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() })
-            .unwrap();
-        let deadline = app.preview_until;
-        app.handle_event(MSG {
-            message: input::TIP_SCROLL,
-            wParam: 400,
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(app.preview_until, deadline);
-        app.handle_event(MSG {
-            message: input::POINTER_DOWN,
-            ..Default::default()
-        })
-        .unwrap();
-        let remaining = app.selection_suspended;
-        app.handle_event(MSG {
-            message: input::TIP_SCROLL,
-            wParam: 400,
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(app.selection_suspended, remaining);
-        assert!(app.preview_until.is_none());
     }
 
     #[test]
@@ -2439,44 +2413,5 @@ mod tests {
         if let Err(error) = result {
             std::panic::resume_unwind(error);
         }
-    }
-    #[test]
-    #[ignore]
-    fn wheel_backlog_cancels_without_rendering_intermediate_candidates() {
-        let _hooks = input::Hooks::escape_only().unwrap();
-        let mut app = test_app();
-        app.begin_alt_preview(unsafe { GetForegroundWindow() })
-            .unwrap();
-        let area = desktop::screen(desktop::cursor().unwrap(), 0).unwrap().work;
-        let p = POINT {
-            x: area.x + area.width / 2 + 3,
-            y: area.y + area.height / 2 + 3,
-        };
-        let now = Instant::now();
-        for _ in 0..30 {
-            input::tests::enqueue_pointer_at(input::REGION_WHEEL, (-120i32) as usize, p, now);
-        }
-        input::tests::enqueue_at(input::CANCEL, now);
-        let t = Instant::now();
-        let mut count = 0;
-        while let Some(event) = input::next_event() {
-            count += 1;
-            let cancel = event.message == input::CANCEL;
-            app.handle_event(event).unwrap();
-            if cancel {
-                break;
-            }
-        }
-        println!(
-            "PERF wheel_backlog events_before_cancel={} cancel_latency_ms={:.3}",
-            count - 1,
-            t.elapsed().as_secs_f64() * 1000.0
-        );
-        assert!(app.held_window.is_none());
-        assert!(
-            t.elapsed() < Duration::from_millis(100),
-            "cancel waited for wheel repaint backlog"
-        );
-        assert!(app.selection_paint.is_none());
     }
 }

@@ -524,31 +524,4 @@ mod tests {
             "Missing font did not fall back to the default system font"
         );
     }
-    #[test]
-    #[ignore = "writes DirectWrite glyph samples for visual comparison"]
-    fn capture_labels() {
-        let folder = std::env::current_dir().unwrap().join("target/text-render");
-        std::fs::create_dir_all(&folder).unwrap();
-        let mut cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
-        for dpi in [96, 120, 144, 192] {
-            for points in [12, 14] {
-                cfg.font_size = points;
-                let image = render("Center 中心区域 Aa 0123", 1000, dpi, 0, &cfg).unwrap();
-                validate(&image);
-                let mut bytes = vec![0u8; 54];
-                bytes[..2].copy_from_slice(b"BM");
-                bytes[2..6].copy_from_slice(&(54 + image.width * image.height * 4).to_le_bytes());
-                bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
-                bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
-                bytes[18..22].copy_from_slice(&image.width.to_le_bytes());
-                bytes[22..26].copy_from_slice(&(-image.height).to_le_bytes());
-                bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
-                bytes[28..30].copy_from_slice(&32u16.to_le_bytes());
-                for pixel in pixels(&image) {
-                    bytes.extend_from_slice(&pixel.to_le_bytes());
-                }
-                std::fs::write(folder.join(format!("dwrite-{dpi}-{points}.bmp")), bytes).unwrap();
-            }
-        }
-    }
 }

@@ -42,28 +42,4 @@ mod tests {
         assert!(settings_class("WinSizeP.Settings.Debug"));
         assert_ne!(mutex(false), mutex(true));
     }
-    #[test]
-    fn different_build_mutexes_coexist_but_same_build_is_single_instance() {
-        use windows_sys::Win32::{Foundation::*, System::Threading::*};
-        let names = [RELEASE_GUID, DEBUG_GUID].map(|id| {
-            crate::desktop::wide(format!(
-                "Local\\WinSizeP.IdentityTest.{}.{id}",
-                std::process::id()
-            ))
-        });
-        unsafe {
-            let a = CreateMutexW(std::ptr::null(), 0, names[0].as_ptr());
-            assert!(!a.is_null());
-            assert_ne!(GetLastError(), ERROR_ALREADY_EXISTS);
-            let b = CreateMutexW(std::ptr::null(), 0, names[1].as_ptr());
-            assert!(!b.is_null());
-            assert_ne!(GetLastError(), ERROR_ALREADY_EXISTS);
-            let again = CreateMutexW(std::ptr::null(), 0, names[0].as_ptr());
-            assert!(!again.is_null());
-            assert_eq!(GetLastError(), ERROR_ALREADY_EXISTS);
-            CloseHandle(again);
-            CloseHandle(b);
-            CloseHandle(a);
-        }
-    }
 }

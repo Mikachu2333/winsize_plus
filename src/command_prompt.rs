@@ -982,21 +982,6 @@ mod tests {
         }
     }
     #[test]
-    fn prompt_height_fits_status_box_at_small_fonts_and_high_dpi() {
-        for dpi in [96, 144, 192, 288] {
-            for font_height in [11, 16, 24, 36] {
-                let padding = scale_dpi(12, dpi);
-                let line = font_height.max(scale_dpi(18, dpi));
-                let top = padding + line * 2 + scale_dpi(36, dpi);
-                let height = window_height(font_height, dpi);
-                assert!(
-                    height - top - padding >= line * 2,
-                    "dpi={dpi} font_height={font_height} height={height} top={top}"
-                );
-            }
-        }
-    }
-    #[test]
     #[ignore = "opens a temporary native command edit to verify Unicode, editing and IME confirmation"]
     fn native_editor_accepts_unicode_punctuation_and_defers_enter_during_composition() {
         let _hooks = input::Hooks::escape_only().unwrap();

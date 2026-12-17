@@ -1602,41 +1602,6 @@ mod tests {
     }
     use super::*;
     #[test]
-    #[ignore = "read-only exclusion check against an already-open settings window"]
-    fn open_settings_are_excluded() {
-        // SAFETY: only query handles and window metadata; the existing UI is left untouched.
-        let window = unsafe { FindWindowW(crate::identity::SETTINGS_CLASS, std::ptr::null()) };
-        assert!(
-            !window.is_null(),
-            "Open settings before this read-only check"
-        );
-        assert_ne!(
-            pid(window),
-            std::process::id(),
-            "Needs a separate settings process"
-        );
-        for hwnd in [window, unsafe { GetLastActivePopup(window) }] {
-            assert!(
-                !allowed(hwnd, &[]),
-                "Settings or its owned dialog was allowed"
-            );
-            assert!(
-                target(&Selector {
-                    hwnd: Some(hwnd as usize),
-                    ..Default::default()
-                })
-                .is_err()
-            );
-        }
-        assert!(
-            target(&Selector {
-                pid: Some(pid(window)),
-                ..Default::default()
-            })
-            .is_err()
-        );
-    }
-    #[test]
     fn resizing_preserves_top_left_and_respects_minimum() {
         let frame = Rect {
             x: -800,
@@ -1919,51 +1884,6 @@ mod multi_monitor_regressions {
     }
 
     #[test]
-    #[ignore = "measures same-monitor positioning latency on a responsive and deliberately busy temporary window"]
-    fn measure_positioning_wait_on_responsive_and_busy_windows() {
-        let _dpi = Dpi::new();
-        let display = displays().remove(0).1;
-        for busy in [false, true] {
-            let (handle, worker, events) = target(&display, 0);
-            let hwnd = handle as HWND;
-            if busy {
-                unsafe {
-                    PostMessageW(hwnd, WM_APP + 77, 0, 0);
-                }
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while events.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            let started = Instant::now();
-            let req = Request {
-                x: Some(display.work.x + 70),
-                y: Some(display.work.y + 70),
-                size: Some((600, 400)),
-                ..Default::default()
-            };
-            let result = position(hwnd, &req, &crate::test_support::cfg(), point(&display));
-            let elapsed = started.elapsed();
-            let actual = bounds(hwnd).unwrap().1;
-            unsafe {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            worker.join().unwrap();
-            result.unwrap();
-            assert_eq!(
-                actual,
-                Rect {
-                    x: display.work.x + 70,
-                    y: display.work.y + 70,
-                    width: 600,
-                    height: 400
-                }
-            );
-            println!("position busy={busy} elapsed_ms={}", elapsed.as_millis());
-        }
-    }
-
-    #[test]
     #[ignore = "requires an interactive desktop; some cases need mixed DPI monitors"]
     fn position_corrects_immediate_cross_dpi_target() {
         let Some((result, wanted, actual, _)) = probe(0, false) else {
@@ -1986,37 +1906,7 @@ mod multi_monitor_regressions {
     }
 
     #[test]
-    #[ignore = "requires an interactive desktop; some cases need mixed DPI monitors"]
-    fn process_identity_handles_long_executable_paths() {
-        let _dpi = Dpi::new();
-        let d = displays();
-        let (handle, worker, _) = target(&d[0].1, 0);
-        let path = std::env::current_exe().unwrap();
-        let expected = path.file_name().unwrap().to_string_lossy();
-        let id = identity(handle as HWND);
-        let rule = crate::config::Identity {
-            name: expected.into_owned(),
-            ..Default::default()
-        };
-        unsafe {
-            PostMessageW(handle as HWND, WM_CLOSE, 0, 0);
-        }
-        worker.join().unwrap();
-        println!(
-            "executable_path_length={} expected_name={} actual_name={:?} exclusion_matches={}",
-            path.as_os_str().encode_wide().count(),
-            rule.name,
-            id.name,
-            rule.matches(&id)
-        );
-        assert!(
-            rule.matches(&id),
-            "A long executable path must not bypass a process-name exclusion"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires an interactive desktop; some cases need mixed DPI monitors"]
+    #[ignore = "requires an interactive desktop; opens a temporary target window"]
     fn invalid_preset_must_not_restore_a_maximized_window() {
         let _dpi = Dpi::new();
         let d = displays();

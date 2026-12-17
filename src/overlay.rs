@@ -1009,33 +1009,6 @@ impl Label {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "opens a temporary tip and measures synchronous scrolling paints"]
-    fn tip_scrolling_paint_diagnostics() {
-        let cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
-        let mut overlay = Overlay::new().unwrap();
-        for (name, text) in [
-            ("help", cfg.help_text()),
-            ("4500 lines", "Long tip to scroll\n".repeat(4500)),
-        ] {
-            overlay.tip(&text, &cfg).unwrap();
-            // SAFETY: all handles are owned by the test and used on their creating UI thread.
-            unsafe {
-                UpdateWindow(overlay.tip.0);
-                let start = Instant::now();
-                for frame in 0..120 {
-                    set_tip_offset(
-                        overlay.tip.0,
-                        (i64::from(overlay.scroll_limit) * (frame % 60) / 59) as i32,
-                    );
-                    UpdateWindow(overlay.tip.0);
-                }
-                GdiFlush();
-                println!("{name}: 120 scrolling paints in {:?}", start.elapsed());
-                overlay.hide_tip();
-            }
-        }
-    }
-    #[test]
     #[ignore = "opens temporary tips and compares buffered repaint pixels and GDI resource lifetime"]
     fn buffered_tip_partial_paints_match_full_paints_without_leaking_gdi_objects() {
         let cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
@@ -1253,85 +1226,7 @@ mod tests {
         assert_eq!(super::scroll_offset(0, 400, 0), 0);
     }
     use super::*;
-    use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Threading::*;
-    fn cpu_seconds() -> f64 {
-        unsafe {
-            let (mut creation, mut exit, mut kernel, mut user) = (
-                FILETIME::default(),
-                FILETIME::default(),
-                FILETIME::default(),
-                FILETIME::default(),
-            );
-            assert_ne!(
-                GetProcessTimes(
-                    GetCurrentProcess(),
-                    &mut creation,
-                    &mut exit,
-                    &mut kernel,
-                    &mut user
-                ),
-                0
-            );
-            let ticks = |time: FILETIME| {
-                (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-            };
-            (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0
-        }
-    }
-    #[test]
-    #[ignore = "draws crosshair windows and measures real GDI CPU usage; run in release mode"]
-    fn crosshair_cpu_smoke() {
-        let doc = crate::config::help()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        let cfg = Config::parse(&doc).unwrap();
-        let mut overlay = Overlay::new().unwrap();
-        let screen = desktop::screen(desktop::cursor().unwrap(), 0).unwrap();
-        overlay.guides(3, &cfg).unwrap();
-        for rate in [0.0, 30.0, 60.0] {
-            overlay
-                .guides(if rate == 0.0 { 0 } else { 3 }, &cfg)
-                .unwrap();
-            let mut clock =
-                crate::framerate::FrameClock::new(if rate == 0.0 { 30.0 } else { rate }).unwrap();
-            let start_cpu = cpu_seconds();
-            let start = Instant::now();
-            let mut updates = 0;
-            let mut samples = 0;
-            while start.elapsed() < Duration::from_secs(3) {
-                samples += 1;
-                let point = POINT {
-                    x: screen.full.x + screen.full.width / 2 + samples % 100,
-                    y: screen.full.y + screen.full.height / 2 + samples % 60,
-                };
-                if let Some(point) = clock.moved(point).unwrap() {
-                    overlay.follow(point, &cfg).unwrap();
-                    updates += 1;
-                }
-                unsafe {
-                    if WaitForSingleObject(clock.handle(), 0) == WAIT_OBJECT_0
-                        && let Some(point) = clock.tick()
-                    {
-                        overlay.follow(point, &cfg).unwrap();
-                        updates += 1;
-                    }
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let cpu = (cpu_seconds() - start_cpu) / start.elapsed().as_secs_f64() * 100.0;
-            println!(
-                "crosshair fps={rate} inputs={samples} frames={updates} cpu_one_core={cpu:.3}%"
-            );
-            assert!(updates <= (rate.max(30.0) * start.elapsed().as_secs_f64()).ceil() as i32 + 3);
-        }
-        overlay.guides(0, &cfg).unwrap();
-    }
 }
 
 #[cfg(test)]

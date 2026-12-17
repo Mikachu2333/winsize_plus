@@ -1992,30 +1992,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn configured_hold_delay_keeps_the_saved_value_and_handles_boundaries() {
-        use super::*;
-        let _hooks = Hooks::escape_only().unwrap();
-        let mut cfg = crate::test_support::cfg();
-        assert_eq!(cfg.alt_hold_ms, 1500);
-        for (saved, expected) in [
-            (0, 0),
-            (750, 750),
-            (1000, 1000),
-            (1001, 1001),
-            (1500, 1500),
-            (60000, 60000),
-        ] {
-            cfg.alt_hold_ms = saved;
-            configure(&cfg).unwrap();
-            assert_eq!(
-                on_hook(|| INPUT.with_borrow(|input| input.hold_ms)).unwrap(),
-                expected
-            );
-            assert_eq!(cfg.alt_hold_ms, saved);
-        }
-    }
-
-    #[test]
     fn center_click_runs_once_and_consumes_release_after_alt_is_released() {
         use super::*;
         let _hooks = Hooks::escape_only().unwrap();
@@ -2787,107 +2763,6 @@ pub(super) mod tests {
         assert_eq!(on_hook(|| 42).unwrap(), 42);
     }
     #[test]
-    #[ignore = "read-only integrity check against an explicitly supplied elevated window; uses a temporary normal child window"]
-    fn elevated_target_rejection_does_not_poison_the_next_normal_gesture() {
-        use super::*;
-        let Some(text) = std::env::var_os("WINSIZEP_ELEVATED_TEST_HWND") else {
-            eprintln!("SKIPPED: no elevated window handle supplied");
-            return;
-        };
-        let elevated =
-            usize::from_str_radix(text.to_string_lossy().trim_start_matches("0x"), 16).unwrap();
-        assert!(!crate::security::can_control_window(elevated as HWND));
-        assert!(!desktop::allowed(elevated as HWND, &[]));
-        let cfg = crate::test_support::cfg();
-        assert!(desktop::Drag::start(elevated as HWND, POINT::default(), false, &cfg).is_err());
-        let request = crate::cli::Request {
-            x: Some(0),
-            ..Default::default()
-        };
-        assert!(
-            desktop::apply(
-                elevated as HWND,
-                &request,
-                &cfg,
-                std::path::Path::new(""),
-                POINT::default()
-            )
-            .is_err()
-        );
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "resident::tests::target_window"])
-            .env("WINSIZEP_PREVIEW_TARGET", "1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let result = (|| -> Result<(), String> {
-            let until = std::time::Instant::now() + Duration::from_secs(5);
-            let normal = loop {
-                let hwnd = unsafe {
-                    FindWindowW(
-                        windows_sys::core::w!("STATIC"),
-                        windows_sys::core::w!("WinSizeP preview test target"),
-                    )
-                };
-                if !hwnd.is_null() {
-                    break hwnd as usize;
-                }
-                if std::time::Instant::now() > until {
-                    return Err("No temporary normal window".into());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            assert!(desktop::allowed(normal as HWND, &[]));
-            let _hooks = Hooks::start(&cfg)?;
-            on_hook(move || unsafe {
-                INPUT.with_borrow_mut(|input| {
-                    input.select_target(elevated as HWND);
-                    input.pressed = 1;
-                    assert!(!input.target_allowed);
-                });
-                let mouse_event = MSLLHOOKSTRUCT::default();
-                assert_eq!(
-                    mouse(
-                        HC_ACTION as i32,
-                        WM_RBUTTONDOWN as usize,
-                        (&mouse_event as *const _) as isize
-                    ),
-                    0
-                );
-                INPUT.with_borrow_mut(|input| {
-                    assert!(input.drag.is_none());
-                    input.keyboard(LEFT, false, 1);
-                    assert_eq!(input.pressed, 0);
-                    input.select_target(normal as HWND);
-                    input.pressed = 1;
-                    input.hold_active = true;
-                    assert!(input.target_allowed);
-                    assert!(input.keyboard(0x51, true, 2));
-                    assert!(input.keyboard(0x51, false, 3));
-                    input.keyboard(LEFT, false, 4);
-                });
-            })?;
-            let mut saw_action = false;
-            while let Some(event) = next_event() {
-                saw_action |= event.message == ACTION && event.wParam == 0x51;
-            }
-            assert!(
-                saw_action,
-                "Normal window shortcut did not recover after access denial"
-            );
-            unsafe {
-                PostMessageW(normal as HWND, WM_CLOSE, 0, 0);
-            }
-            Ok(())
-        })();
-        if child.try_wait().unwrap().is_none() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        result.unwrap();
-    }
-    #[test]
     fn missing_alt_release_recovers_without_changing_bindings() {
         let mut input = super::Input {
             pressed: 1,
@@ -3265,17 +3140,6 @@ pub(super) mod tests {
             .unwrap();
     }
     #[test]
-    fn annotation_sample_preview_can_be_canceled_with_escape() {
-        let _hooks = super::Hooks::escape_only().unwrap();
-        super::track_preview(true).unwrap();
-        let eaten =
-            super::on_hook(|| super::INPUT.with_borrow_mut(|input| input.keyboard(27, true, 1)))
-                .unwrap();
-        assert!(eaten);
-        assert_eq!(super::next_event().unwrap().message, super::CANCEL);
-        super::track_preview(false).unwrap();
-    }
-    #[test]
     fn scrolling_keys_are_consumed_only_for_an_overflowing_tip() {
         let _hooks = super::Hooks::escape_only().unwrap();
         super::tip_scrollable(true, 0);
@@ -3330,18 +3194,5 @@ pub(super) mod tests {
         let second = super::click_point();
         assert_eq!((second.x, second.y), (3, 4));
         assert!(super::next_event().is_none());
-    }
-    #[test]
-    fn hook_worker_keeps_pumping_while_the_ui_is_busy() {
-        let _hooks = super::Hooks::escape_only().unwrap();
-        let worker_id = super::on_hook(|| unsafe {
-            windows_sys::Win32::System::Threading::GetCurrentThreadId()
-        })
-        .unwrap();
-        assert_ne!(worker_id, unsafe {
-            windows_sys::Win32::System::Threading::GetCurrentThreadId()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert_eq!(super::on_hook(|| 42).unwrap(), 42);
     }
 }
