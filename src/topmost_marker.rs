@@ -395,16 +395,13 @@ pub struct Markers {
     font: Option<Font>,
     window: Option<Window>,
     hooks: Vec<HWINEVENTHOOK>,
+    pid_hooks: HashMap<u32, Vec<HWINEVENTHOOK>>,
     letter: u16,
     style: TopmostStyle,
 }
 impl Drop for Markers {
     fn drop(&mut self) {
-        for hook in self.hooks.drain(..) {
-            unsafe {
-                UnhookWinEvent(hook);
-            }
-        }
+        self.unlisten();
         if self
             .window
             .as_ref()
@@ -452,9 +449,10 @@ impl Markers {
                 return Err(err());
             }
             let window = Window(receiver);
-            let mut markers = Self {
+            let markers = Self {
                 badges: HashMap::new(),
                 hooks: Vec::new(),
+                pid_hooks: HashMap::new(),
                 font: cfg
                     .topmost_marker
                     .enabled
@@ -471,38 +469,103 @@ impl Markers {
                 null_mut(),
             ))?;
             RECEIVER.set(receiver);
-            if markers.style.enabled {
-                markers.listen()?;
-            }
             Ok(markers)
         }
     }
-    fn listen(&mut self) -> Result<(), String> {
-        // Subscribe only to narrow event ranges that affect window geometry/visibility/Z-order
-        // and skip our own process's high-frequency overlay updates.
-        for (first, last) in [
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
-            // STATECHANGE is 0x800A and LOCATIONCHANGE is 0x800B. SetWinEventHook
-            // rejects a range whose minimum is greater than its maximum (error 1426).
-            (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-        ] {
-            let hook = unsafe {
-                SetWinEventHook(
-                    first,
-                    last,
-                    null_mut(),
-                    Some(event),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-            if hook.is_null() {
-                return Err(err());
+    fn unlisten(&mut self) {
+        for hook in self.hooks.drain(..) {
+            unsafe {
+                UnhookWinEvent(hook);
             }
-            self.hooks.push(hook);
+        }
+        for (_, hooks) in self.pid_hooks.drain() {
+            for hook in hooks {
+                unsafe {
+                    UnhookWinEvent(hook);
+                }
+            }
+        }
+    }
+    fn install_hook(first: u32, last: u32, pid: u32) -> Result<HWINEVENTHOOK, String> {
+        let hook = unsafe {
+            SetWinEventHook(
+                first,
+                last,
+                null_mut(),
+                Some(event),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_null() {
+            return Err(err());
+        }
+        Ok(hook)
+    }
+    fn sync_hooks(&mut self) -> Result<(), String> {
+        if !self.style.enabled || self.badges.is_empty() {
+            self.unlisten();
+            return Ok(());
+        }
+        // Only watch low-frequency Z-order/destroy events globally while badges exist.
+        if self.hooks.is_empty() {
+            for range in [
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+                (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
+            ] {
+                self.hooks.push(Self::install_hook(range.0, range.1, 0)?);
+            }
+        }
+        // Scope high-frequency geometry/state events strictly to processes with pinned windows.
+        let mut active_pids = HashSet::new();
+        for &target in self.badges.keys() {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(target, &mut pid);
+            }
+            if pid != 0 {
+                active_pids.insert(pid);
+            }
+        }
+        self.pid_hooks.retain(|pid, hooks| {
+            if active_pids.contains(pid) {
+                true
+            } else {
+                for hook in hooks.drain(..) {
+                    unsafe {
+                        UnhookWinEvent(hook);
+                    }
+                }
+                false
+            }
+        });
+        for pid in active_pids {
+            if self.pid_hooks.contains_key(&pid) {
+                continue;
+            }
+            let mut installed = Vec::with_capacity(4);
+            for (first, last) in [
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+                // STATECHANGE is 0x800A and LOCATIONCHANGE is 0x800B. SetWinEventHook
+                // rejects a range whose minimum is greater than its maximum (error 1426).
+                (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            ] {
+                match Self::install_hook(first, last, pid) {
+                    Ok(hook) => installed.push(hook),
+                    Err(problem) => {
+                        for hook in installed {
+                            unsafe {
+                                UnhookWinEvent(hook);
+                            }
+                        }
+                        return Err(problem);
+                    }
+                }
+            }
+            self.pid_hooks.insert(pid, installed);
         }
         Ok(())
     }
@@ -542,15 +605,8 @@ impl Markers {
             self.style = cfg.topmost_marker.clone();
             if !self.style.enabled {
                 HAS_BADGES.set(false);
-                for hook in self.hooks.drain(..) {
-                    unsafe {
-                        UnhookWinEvent(hook);
-                    }
-                }
+                self.unlisten();
             } else {
-                if self.hooks.is_empty() {
-                    self.listen()?;
-                }
                 self.discover()?;
             }
         }
@@ -618,6 +674,11 @@ impl Markers {
             },
         );
         HAS_BADGES.set(!self.badges.is_empty());
+        if let Err(problem) = self.sync_hooks()
+            && error.is_none()
+        {
+            error = Some(problem);
+        }
         error.map_or(Ok(()), Err)
     }
 }
@@ -866,11 +927,13 @@ mod tests {
         }
         let before = resources();
         let mut markers = Markers::start(&cfg).unwrap();
+        assert!(markers.hooks.is_empty() && markers.pid_hooks.is_empty());
         settle(&mut markers, |_| desktop::topmost(target.hwnd).unwrap());
         toggle(target.hwnd, &cfg);
         settle(&mut markers, |markers| {
             !desktop::topmost(target.hwnd).unwrap() && markers.badges.is_empty()
         });
+        assert!(markers.hooks.is_empty() && markers.pid_hooks.is_empty());
         assert!(unsafe { GetPropW(target.hwnd, MANAGED) }.is_null());
 
         let foreground = unsafe { GetForegroundWindow() };
@@ -878,6 +941,8 @@ mod tests {
         settle(&mut markers, |markers| {
             markers.badges.contains_key(&target.hwnd)
         });
+        assert_eq!(markers.hooks.len(), 2);
+        assert_eq!(markers.pid_hooks.len(), 1);
         let badge = &markers.badges[&target.hwnd];
         let mut hwnd = badge.window.0;
         let frame = desktop::bounds(target.hwnd).unwrap().1;
@@ -984,7 +1049,12 @@ mod tests {
         }
         cfg.topmost_marker.enabled = false;
         markers.configure(&cfg).unwrap();
-        assert!(markers.badges.is_empty() && markers.hooks.is_empty() && markers.font.is_none());
+        assert!(
+            markers.badges.is_empty()
+                && markers.hooks.is_empty()
+                && markers.pid_hooks.is_empty()
+                && markers.font.is_none()
+        );
         assert!(desktop::topmost(target.hwnd).unwrap());
         let disabled_target = Target::new();
         toggle(disabled_target.hwnd, &cfg);
@@ -1060,6 +1130,7 @@ mod tests {
             );
         }
         settle(&mut markers, |markers| markers.badges.is_empty());
+        assert!(markers.hooks.is_empty() && markers.pid_hooks.is_empty());
         assert!(unsafe { GetPropW(target.hwnd, MANAGED) }.is_null());
 
         toggle(target.hwnd, &cfg);
