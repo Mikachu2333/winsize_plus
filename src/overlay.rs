@@ -453,6 +453,7 @@ pub struct Overlay {
     tip_text: String,
     tip_display: Option<Display>,
     tip_epoch: u64,
+    tip_theme: String,
     tip_dark: bool,
     segments: Vec<Panel>,
     mode: u8,
@@ -508,6 +509,7 @@ impl Overlay {
                 tip_text: String::new(),
                 tip_display: None,
                 tip_epoch: desktop::display_epoch(),
+                tip_theme: String::new(),
                 tip_dark: false,
                 segments: Vec::new(),
                 mode: 0,
@@ -702,6 +704,7 @@ impl Overlay {
         crate::input::tip_scrollable(self.scroll_limit > 0, self.tip.0 as usize);
         self.tip_display = Some(screen);
         self.tip_epoch = desktop::display_epoch();
+        self.tip_theme = cfg.theme.clone();
         self.tip_dark = index == 2;
         Ok(())
     }
@@ -714,16 +717,18 @@ impl Overlay {
         if self.tip.1.get().is_none() {
             return Ok(());
         }
+        let epoch = desktop::display_epoch();
+        let dpi_unchanged = self.tip_display.as_ref().is_some_and(|d| {
+            d.dpi
+                == unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.tip.0) } as i32
+        });
+        if self.tip_epoch == epoch && self.tip_theme == cfg.theme && dpi_unchanged {
+            return Ok(());
+        }
         let resolved_dark =
             cfg.theme == "dark" || (cfg.theme == "system" && dark());
-        let epoch = desktop::display_epoch();
-        if self.tip_epoch == epoch
-            && self.tip_dark == resolved_dark
-            && self.tip_display.as_ref().is_some_and(|d| {
-                d.dpi
-                    == unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.tip.0) } as i32
-            })
-        {
+        if self.tip_epoch == epoch && self.tip_dark == resolved_dark && dpi_unchanged {
+            self.tip_theme = cfg.theme.clone();
             return Ok(());
         }
         let screen =

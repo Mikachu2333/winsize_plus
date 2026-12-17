@@ -443,12 +443,21 @@ impl Input {
             let _ = self.update_mouse();
         }
     }
+    fn needs_reconcile(&self) -> bool {
+        !self.paused && (self.pressed != 0 || self.drag.is_some() || self.cast_buttons != 0)
+    }
     fn hold_wait(&self, time: u32) -> u32 {
-        self.hold_started.map_or(100, |when| {
-            self.hold_ms
+        if let Some(when) = self.hold_started {
+            return self
+                .hold_ms
                 .saturating_sub(time.wrapping_sub(when))
-                .clamp(1, 100)
-        })
+                .clamp(1, 100);
+        }
+        if self.needs_reconcile() {
+            100
+        } else {
+            INFINITE
+        }
     }
     fn select_target(&mut self, hwnd: HWND) {
         self.gesture_target = hwnd;
@@ -471,6 +480,9 @@ impl Input {
         self.cast_wheel_time = None;
     }
     fn reconcile_keys(&mut self, down: impl Fn(u32) -> bool) -> bool {
+        if self.pressed == 0 && self.drag.is_none() && self.cast_buttons == 0 {
+            return false;
+        }
         let physical = u8::from(down(LEFT)) | (u8::from(down(RIGHT)) << 1);
         let fg = unsafe { GetForegroundWindow() };
         // If focus crossed into a higher-integrity/secure desktop (UAC/elevated window),
@@ -937,21 +949,26 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 post_event(CAST_MOUSE, action as usize, flags as isize, Some(data.pt));
             }
-            // Clicking the tip's scrollbar must not dismiss an Alt preview or begin a drag.
-            let tip_window = INPUT.with(|cell| {
-                let Ok(input) = cell.try_borrow() else {
-                    return 0;
-                };
-                if input.tip_scrollable
-                    && input.drag.is_none()
-                    && input.tip_window != 0
-                    && WindowFromPoint(data.pt) as usize == input.tip_window
-                {
-                    input.tip_window
-                } else {
-                    0
-                }
-            });
+            // Clicking or scrolling the tip's scrollbar must not dismiss an Alt preview or begin a drag.
+            // Plain mouse moves never alter tip scrolling and must not call WindowFromPoint at mouse poll rate.
+            let tip_window = if wp as u32 == WM_MOUSEMOVE {
+                0
+            } else {
+                INPUT.with(|cell| {
+                    let Ok(input) = cell.try_borrow() else {
+                        return 0;
+                    };
+                    if input.tip_scrollable
+                        && input.drag.is_none()
+                        && input.tip_window != 0
+                        && WindowFromPoint(data.pt) as usize == input.tip_window
+                    {
+                        input.tip_window
+                    } else {
+                        0
+                    }
+                })
+            };
             if tip_window != 0 {
                 if wp as u32 == WM_MOUSEWHEEL {
                     let pos =
@@ -1582,14 +1599,29 @@ impl Hooks {
                             worker_movement.queued.store(false, Ordering::Release);
                             post(RECOVERED, usize::from(recovered), 0);
                         }
-                        heartbeat = std::time::Instant::now();
-                        match MsgWaitForMultipleObjectsEx(
+                        let wait_ms = if retry_hook.is_some() {
+                            1000
+                        } else {
+                            INPUT.with_borrow(|input| input.hold_wait(GetTickCount()))
+                        };
+                        let wait_started = std::time::Instant::now();
+                        let waited = MsgWaitForMultipleObjectsEx(
                             1,
                             &(event.0 as HANDLE),
-                            INPUT.with_borrow(|input| input.hold_wait(GetTickCount())),
+                            wait_ms,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
-                        ) {
+                        );
+                        // Keep `heartbeat` at `wait_started` only when a bounded wait stretched
+                        // far past its deadline (OS stall/sleep). Normal idle sleep resets it so
+                        // waking up after inactivity does not falsely re-arm hooks.
+                        let wait_stalled = wait_ms != INFINITE
+                            && wait_started.elapsed()
+                                > Duration::from_millis(u64::from(wait_ms) + 650);
+                        if !wait_stalled {
+                            heartbeat = std::time::Instant::now();
+                        }
+                        match waited {
                             WAIT_OBJECT_0 => {
                                 while let Ok(command) = receive.try_recv() {
                                     if worker_stop.load(Ordering::Acquire) {
@@ -1615,7 +1647,8 @@ impl Hooks {
                             }
                             WAIT_TIMEOUT => {
                                 INPUT.with_borrow_mut(|input| {
-                                    if GetTickCount().wrapping_sub(input.last_event) >= 150
+                                    if input.needs_reconcile()
+                                        && GetTickCount().wrapping_sub(input.last_event) >= 150
                                         && input
                                             .reconcile_keys(|key| GetAsyncKeyState(key as i32) < 0)
                                     {
