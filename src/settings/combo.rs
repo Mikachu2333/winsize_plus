@@ -14,6 +14,7 @@ pub const COMMIT: u32 = 0x7f01;
 #[derive(Clone)]
 struct Search {
     options: Rc<Vec<(String, String)>>,
+    labels: Rc<Vec<Vec<u16>>>,
     terms: Rc<Vec<String>>,
     visible: Option<Rc<Vec<usize>>>,
     restored: bool,
@@ -175,6 +176,9 @@ pub fn attach(combo: HWND, zh: bool) {
         }
     }
 }
+pub fn wide_labels(options: &[(String, String)]) -> Vec<Vec<u16>> {
+    options.iter().map(|(_, label)| wide(label)).collect()
+}
 pub fn populate(combo: HWND, options: &[(String, String)], selected: &str) {
     let terms = options
         .iter()
@@ -188,18 +192,30 @@ pub fn populate_with_terms(
     terms: Vec<String>,
     selected: &str,
 ) {
+    let labels = Rc::new(wide_labels(options));
+    populate_shared(combo, Rc::new(options.to_vec()), labels, Rc::new(terms), selected);
+}
+pub fn populate_shared(
+    combo: HWND,
+    options: Rc<Vec<(String, String)>>,
+    labels: Rc<Vec<Vec<u16>>>,
+    terms: Rc<Vec<String>>,
+    selected: &str,
+) {
     debug_assert_eq!(options.len(), terms.len());
+    debug_assert_eq!(options.len(), labels.len());
     SEARCHES.with_borrow_mut(|all| {
         all.insert(
             combo as usize,
             Search {
-                options: Rc::new(options.to_vec()),
-                terms: Rc::new(terms),
-                visible: None,
-                restored: false,
                 committed: options
                     .iter()
                     .position(|(v, _)| v.eq_ignore_ascii_case(selected)),
+                options,
+                labels,
+                terms,
+                visible: None,
+                restored: false,
                 query: String::new(),
                 busy: false,
                 composing: false,
@@ -240,7 +256,7 @@ fn rebuild(combo: HWND, search: &Search, indices: &[usize]) {
     send(combo, CB_RESETCONTENT, 0, 0);
     let bytes: usize = indices
         .iter()
-        .map(|&i| (search.options[i].1.encode_utf16().count() + 1) * 2)
+        .map(|&i| search.labels[i].len() * 2)
         .sum();
     send(combo, CB_INITSTORAGE, indices.len(), bytes as isize);
     for &original in indices {
@@ -248,7 +264,7 @@ fn rebuild(combo: HWND, search: &Search, indices: &[usize]) {
             combo,
             CB_ADDSTRING,
             0,
-            wide(&search.options[original].1).as_ptr() as isize,
+            search.labels[original].as_ptr() as isize,
         );
         if index >= 0 {
             send(combo, CB_SETITEMDATA, index as usize, original as isize);

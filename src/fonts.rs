@@ -15,31 +15,63 @@ impl Drop for Font {
     }
 }
 
+thread_local! {
+    static SYSTEM_FACES: std::cell::RefCell<(u64, Vec<(i32, LOGFONTW)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
 pub fn system_face(dpi: i32) -> LOGFONTW {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: metrics has the size and lifetime required by the synchronous Win32 call.
-    unsafe {
-        SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS,
-            metrics.cbSize,
-            from_mut(&mut metrics).cast(),
-            0,
-            dpi as u32,
-        );
-    }
-    if metrics.lfMessageFont.lfFaceName[0] == 0 {
-        let name = wide("Segoe UI");
-        metrics.lfMessageFont.lfFaceName[..name.len()].copy_from_slice(&name);
-        metrics.lfMessageFont.lfHeight = -((12 * dpi + 48) / 96);
-    }
-    metrics.lfMessageFont
+    let epoch = crate::desktop::display_epoch();
+    SYSTEM_FACES.with_borrow_mut(|cache| {
+        if cache.0 != epoch {
+            cache.0 = epoch;
+            cache.1.clear();
+        }
+        if let Some((_, face)) = cache.1.iter().find(|(cached_dpi, _)| *cached_dpi == dpi) {
+            return *face;
+        }
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: metrics has the size and lifetime required by the synchronous Win32 call.
+        unsafe {
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                from_mut(&mut metrics).cast(),
+                0,
+                dpi as u32,
+            );
+        }
+        if metrics.lfMessageFont.lfFaceName[0] == 0 {
+            let name = wide("Segoe UI");
+            metrics.lfMessageFont.lfFaceName[..name.len()].copy_from_slice(&name);
+            metrics.lfMessageFont.lfHeight = -((12 * dpi + 48) / 96);
+        }
+        let face = metrics.lfMessageFont;
+        if cache.1.len() >= 8 {
+            cache.1.remove(0);
+        }
+        cache.1.push((dpi, face));
+        face
+    })
 }
 
 impl Font {
     pub fn new(family: &str, points: i32, dpi: i32, bold: bool) -> Result<Self, String> {
+        Self::build(family, points, dpi, bold, true)
+    }
+    pub(crate) fn new_unmeasured(family: &str, points: i32, dpi: i32) -> Result<Self, String> {
+        Self::build(family, points, dpi, false, false)
+    }
+    fn build(
+        family: &str,
+        points: i32,
+        dpi: i32,
+        bold: bool,
+        measure: bool,
+    ) -> Result<Self, String> {
         let quality = CLEARTYPE_QUALITY;
         let mut face = system_face(dpi);
         if !family.eq_ignore_ascii_case("SystemFont") {
@@ -62,22 +94,26 @@ impl Font {
         if handle.is_null() {
             Err(err())
         } else {
-            let height = unsafe {
-                let dc = GetDC(null_mut());
-                if dc.is_null() {
-                    1
-                } else {
-                    let old = SelectObject(dc, handle);
-                    let mut metrics = TEXTMETRICW::default();
-                    let ok = GetTextMetricsW(dc, &mut metrics) != 0;
-                    SelectObject(dc, old);
-                    ReleaseDC(null_mut(), dc);
-                    if ok {
-                        (metrics.tmHeight + metrics.tmExternalLeading).max(1)
-                    } else {
+            let height = if measure {
+                unsafe {
+                    let dc = GetDC(null_mut());
+                    if dc.is_null() {
                         1
+                    } else {
+                        let old = SelectObject(dc, handle);
+                        let mut metrics = TEXTMETRICW::default();
+                        let ok = GetTextMetricsW(dc, &mut metrics) != 0;
+                        SelectObject(dc, old);
+                        ReleaseDC(null_mut(), dc);
+                        if ok {
+                            (metrics.tmHeight + metrics.tmExternalLeading).max(1)
+                        } else {
+                            1
+                        }
                     }
                 }
+            } else {
+                1
             };
             Ok(Self(handle, height))
         }

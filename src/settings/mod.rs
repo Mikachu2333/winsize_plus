@@ -622,12 +622,21 @@ impl Editor {
         self.tooltip.hide();
         self.active_combo = None;
         let key = (tab, if tab == 5 { axis } else { 0 });
-        if let Some((rows, scroll)) = self.pages.remove(&key) {
+        let cached = self.pages.remove(&key).and_then(|(rows, scroll)| {
             self.rows = rows;
+            if self.rows_changed() {
+                self.rows.clear();
+                None
+            } else {
+                Some(scroll)
+            }
+        });
+        if let Some(scroll) = cached {
             self.scroll[1] = scroll;
             Self::show_cached_rows(&self.rows);
             self.mark_active_tab(tab);
             self.update_axis_controls();
+            self.refresh_mapping_options();
             self.update_values();
             self.layout()?;
             self.render()?;
@@ -1452,7 +1461,12 @@ impl Editor {
             .get(index.wrapping_sub(1))
             .is_some_and(|previous| schema::group(&previous.field) != schema::group(field))
     }
-    fn create_row(&self, index: usize, field: Field) -> Result<Row, String> {
+    fn create_row(
+        &self,
+        index: usize,
+        field: Field,
+        shared_actions: Option<&SharedActions>,
+    ) -> Result<Row, String> {
         let mut row = Row::placeholder(field);
         if self.starts_group(index, &row.field) {
             self.control(&mut row, index, 11, "STATIC", "", SS_OWNERDRAW)?;
@@ -1638,7 +1652,6 @@ impl Editor {
                         self.cfg.tr("Preview this region", "预览此分区"),
                         BS_PUSHBUTTON as u32 | WS_TABSTOP,
                     )?;
-                    row.options = schema::actions(&self.cfg);
                     self.control(
                         &mut row,
                         index,
@@ -1647,12 +1660,15 @@ impl Editor {
                         "",
                         WS_VSCROLL | WS_TABSTOP,
                     )?;
-                    populate_actions(
-                        row.c(0),
-                        &row.options,
-                        &text,
-                        self.font.height() + self.s(14),
-                    );
+                    let height = self.font.height() + self.s(14);
+                    if let Some(shared) = shared_actions {
+                        row.options = shared.options.as_ref().clone();
+                        populate_shared_actions(row.c(0), shared, &text, height);
+                    } else {
+                        let shared = SharedActions::new(&self.cfg);
+                        row.options = shared.options.as_ref().clone();
+                        populate_shared_actions(row.c(0), &shared, &text, height);
+                    }
                 }
             }
             Kind::Color(channels) => {
@@ -1777,17 +1793,19 @@ impl Editor {
         }
         self.update_axis_controls();
         let lazy_rows = self.lazy_rows();
-        for (index, field) in schema::fields(self.tab, self.axis, &self.cfg, &self.doc)
-            .into_iter()
-            .enumerate()
-        {
+        let fields = schema::fields(self.tab, self.axis, &self.cfg, &self.doc);
+        let shared_actions = fields
+            .iter()
+            .any(|field| matches!(field.kind, Kind::Mapping) && field.section != "presets")
+            .then(|| SharedActions::new(&self.cfg));
+        for (index, field) in fields.into_iter().enumerate() {
             let lazy = lazy_rows
                 && field.section == "presets"
                 && matches!(field.kind, Kind::Mapping);
             let row = if lazy {
                 Row::placeholder(field)
             } else {
-                self.create_row(index, field)?
+                self.create_row(index, field, shared_actions.as_ref())?
             };
             self.rows.push(row);
         }
@@ -1795,7 +1813,7 @@ impl Editor {
         self.layout()?;
         for row in &self.rows {
             for hwnd in row.controls {
-                if !hwnd.is_null() {
+                if !hwnd.is_null() && class_is(hwnd, "edit") {
                     send(hwnd, EDIT_LAYOUT, 0, 0);
                 }
             }
@@ -2284,7 +2302,7 @@ impl Editor {
                 && bottom >= self.scroll[1]
                 && top <= self.scroll[1] + client.bottom
             {
-                self.rows[index] = self.create_row(index, row.field.clone())?;
+                self.rows[index] = self.create_row(index, row.field.clone(), None)?;
                 changed = true;
             }
         }
@@ -2763,6 +2781,9 @@ impl Editor {
         // The edit already updated the live preview. Saving only restarts it
         // when merging concurrent file changes alters the effective settings.
         let preview_changed = cfg != self.cfg;
+        let invalidate_cache = cfg.zh != self.cfg.zh
+            || cfg.font != self.cfg.font
+            || cfg.font_size != self.cfg.font_size;
         self.apply_config(cfg)?;
         let mut reflow = false;
         for row in &mut self.rows {
@@ -2799,7 +2820,9 @@ impl Editor {
         self.dirty.clear();
         self.save_error.set(false);
         self.saved_status(self.cfg.tr("Saved", "已保存"), false);
-        self.invalidate_pages();
+        if invalidate_cache {
+            self.invalidate_pages();
+        }
         if rebuild || self.rows_changed() {
             self.rebuild()?;
         } else {
@@ -3029,21 +3052,28 @@ impl Editor {
     }
 
     fn refresh_mapping_options(&mut self) {
+        if !self
+            .rows
+            .iter()
+            .any(|row| matches!(row.field.kind, Kind::Mapping) && row.field.section != "presets")
+        {
+            return;
+        }
         let height = self.font.height() + self.s(14);
+        let shared = SharedActions::new(&self.cfg);
         for row in &mut self.rows {
             if !matches!(row.field.kind, Kind::Mapping) || row.field.section == "presets" {
                 continue;
             }
-            let options = schema::actions(&self.cfg);
-            if row.options != options {
+            if row.options != *shared.options {
                 let selected = self
                     .doc
                     .get(&row.field.section)
                     .and_then(|table| table.get(&row.field.key))
                     .and_then(Item::as_str)
                     .unwrap_or("");
-                row.options = options;
-                populate_actions(row.c(0), &row.options, selected, height);
+                row.options = shared.options.as_ref().clone();
+                populate_shared_actions(row.c(0), &shared, selected, height);
             }
         }
     }
@@ -3852,8 +3882,31 @@ fn action_terms(options: &[(String, String)]) -> Vec<String> {
         })
         .collect()
 }
-fn populate_actions(hwnd: HWND, options: &[(String, String)], selected: &str, height: i32) {
-    crate::settings::combo::populate_with_terms(hwnd, options, action_terms(options), selected);
+struct SharedActions {
+    options: std::rc::Rc<Vec<(String, String)>>,
+    labels: std::rc::Rc<Vec<Vec<u16>>>,
+    terms: std::rc::Rc<Vec<String>>,
+}
+impl SharedActions {
+    fn new(cfg: &Config) -> Self {
+        let options = schema::actions(cfg);
+        let labels = crate::settings::combo::wide_labels(&options);
+        let terms = action_terms(&options);
+        Self {
+            options: std::rc::Rc::new(options),
+            labels: std::rc::Rc::new(labels),
+            terms: std::rc::Rc::new(terms),
+        }
+    }
+}
+fn populate_shared_actions(hwnd: HWND, shared: &SharedActions, selected: &str, height: i32) {
+    crate::settings::combo::populate_shared(
+        hwnd,
+        std::rc::Rc::clone(&shared.options),
+        std::rc::Rc::clone(&shared.labels),
+        std::rc::Rc::clone(&shared.terms),
+        selected,
+    );
     send(hwnd, CB_SETITEMHEIGHT, 0, height as isize);
 }
 fn rename_entry(table: &mut toml_edit::Table, old: &str, new: &str) {

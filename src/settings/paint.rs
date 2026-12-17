@@ -14,7 +14,43 @@ use windows_sys::{
     },
     core::w,
 };
-thread_local! { static FONTS: RefCell<HashMap<(i32, String), Font>> = RefCell::new(HashMap::new()); }
+thread_local! {
+    static FONTS: RefCell<FontCache> = RefCell::new(FontCache::default());
+}
+#[derive(Default)]
+struct FontCache {
+    entries: HashMap<(i32, String), (u64, Option<Font>)>,
+    clock: u64,
+}
+impl FontCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+    fn get_or_insert(&mut self, dpi: i32, family: String, label: &[u16]) -> Option<HFONT> {
+        const LIMIT: usize = 256;
+        let key = (dpi, family);
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((last_used, cached)) = self.entries.get_mut(&key) {
+            *last_used = tick;
+            return cached.as_ref().map(|font| font.0);
+        }
+        if self.entries.len() >= LIMIT {
+            // Evict the oldest quarter instead of wiping active visible items.
+            let mut ages: Vec<u64> = self.entries.values().map(|(used, _)| *used).collect();
+            ages.sort_unstable();
+            let cutoff = ages[ages.len() / 4];
+            self.entries.retain(|_, (used, _)| *used > cutoff);
+        }
+        let created = Font::new_unmeasured(&key.1, 0, dpi)
+            .ok()
+            .filter(|font| font.supports_label(label));
+        let handle = created.as_ref().map(|font| font.0);
+        self.entries.insert(key, (tick, created));
+        handle
+    }
+}
 fn text(hwnd: HWND) -> Vec<u16> {
     unsafe {
         let mut text = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
@@ -220,22 +256,17 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
                             } else {
                                 String::from_utf16_lossy(&label[..actual])
                             };
-                            FONTS.with_borrow_mut(|fonts| {
-                                const LIMIT: usize = 64;
-                                let placeholder =
-                                    family == "No matches" || family == "无匹配结果";
-                                if !placeholder && !fonts.contains_key(&(dpi, family.clone())) {
-                                    if fonts.len() >= LIMIT {
-                                        fonts.clear();
+                            let placeholder =
+                                family == "No matches" || family == "无匹配结果";
+                            if !placeholder {
+                                FONTS.with_borrow_mut(|fonts| {
+                                    if let Some(preview_font) =
+                                        fonts.get_or_insert(dpi, family, &label[..actual])
+                                    {
+                                        SelectObject(dc, preview_font);
                                     }
-                                    if let Ok(font) = label_font(&family, &label[..actual], dpi) {
-                                        fonts.insert((dpi, family.clone()), font);
-                                    }
-                                }
-                                if let Some(font) = fonts.get(&(dpi, family)) {
-                                    SelectObject(dc, font.0);
-                                }
-                            });
+                                });
+                            }
                         }
                         rect.left += scale(6);
                         rect.right -= scale(4);
@@ -367,14 +398,15 @@ pub fn draw(root: HWND, draw: &DRAWITEMSTRUCT) {
     }
 }
 pub fn reset_fonts() {
-    FONTS.with_borrow_mut(HashMap::clear);
+    FONTS.with_borrow_mut(FontCache::clear);
 }
+#[cfg(test)]
 fn label_font(family: &str, label: &[u16], dpi: i32) -> Result<Font, String> {
-    let font = Font::new(family, 0, dpi, false)?;
+    let font = Font::new_unmeasured(family, 0, dpi)?;
     if font.supports_label(label) {
         Ok(font)
     } else {
-        Font::new("SystemFont", 0, dpi, false)
+        Font::new_unmeasured("SystemFont", 0, dpi)
     }
 }
 
