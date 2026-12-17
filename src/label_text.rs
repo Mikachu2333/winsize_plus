@@ -452,18 +452,6 @@ impl Drop for Image {
         }
     }
 }
-pub fn render(
-    caption: &str,
-    width: i32,
-    dpi: i32,
-    color: u32,
-    cfg: &Config,
-) -> Result<Image, String> {
-    with_renderer(|renderer| {
-        let style = renderer.style(&cfg.font, cfg.font_size, dpi);
-        renderer.render(caption, width, dpi, color, &style)
-    })
-}
 pub(crate) fn render_cached(
     caption: &str,
     width: i32,
