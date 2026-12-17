@@ -136,6 +136,7 @@ Pin = "Top"
 Exclude = "Ignore"
 Screen = "Monitor"
 Cross = "Cross"
+Opacity = "Opacity"
 
 # Windows 11 and Windows 10 system tray overflow menus.
 [[exclusions]]

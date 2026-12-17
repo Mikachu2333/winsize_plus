@@ -667,6 +667,13 @@ mod tests {
     #[test]
     fn opacity_action_is_searchable_by_transparency_in_settings_and_action_combos() {
         let mut doc = config::help().parse::<DocumentMut>().unwrap();
+        let default_index = Index::build(&doc).unwrap();
+        for query in ["transparency", "透明度", "不透明度", "alpha", "opacity"] {
+            assert!(
+                matches(&default_index, query, 4, "commands", "Opacity"),
+                "default config missing {query}"
+            );
+        }
         doc["keys"]["O"] = toml_edit::value("Opacity");
         doc["commands"]["Alpha"] = toml_edit::value("Opacity");
         let index = Index::build(&doc).unwrap();
