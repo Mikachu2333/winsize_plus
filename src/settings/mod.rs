@@ -446,6 +446,8 @@ fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
             } else {
                 old.bottom - old.top == height.max(1)
             };
+            let visible = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            let redraw = if visible { 0 } else { SWP_NOREDRAW };
             if old.right - old.left == width.max(1) && same_height {
                 if (old.left, old.top) != (x, y) {
                     SetWindowPos(
@@ -455,7 +457,7 @@ fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
                         y,
                         0,
                         0,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | redraw,
                     );
                 }
                 return;
@@ -474,16 +476,18 @@ fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
                 y,
                 width.max(1),
                 height.max(1),
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | redraw,
             );
             // Resizing can change line wrapping and the edit formatting rectangle.
             // Repaint the whole child instead of retaining pixels from its old width.
-            RedrawWindow(
-                hwnd,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-            );
+            if visible {
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+            }
         }
     }
 }
@@ -1086,6 +1090,7 @@ impl Editor {
             KillTimer(self.window.0, SEARCH_TIMER);
         }
         let was_visible = self.search.visible;
+        let had_highlight = self.search.highlight.is_some();
         self.search.visible = false;
         self.search.dismissed = true;
         if clear {
@@ -1094,9 +1099,14 @@ impl Editor {
             self.search.highlight = None;
             set_text(self.search.edit, "");
         }
-        self.layout()?;
         if was_visible {
+            self.layout()?;
             self.render()?;
+        } else if clear && had_highlight {
+            self.update_search_highlight();
+            unsafe {
+                InvalidateRect(self.panes[1], null(), 1);
+            }
         }
         Ok(())
     }
@@ -1825,7 +1835,10 @@ impl Editor {
             }
             return Ok(());
         }
-        self.layout()?;
+        {
+            let _redraw = RedrawGuard::new(self.panes[1]);
+            self.layout()?;
+        }
         // Finish the damaged areas before the next interactive resize frame.
         unsafe {
             RedrawWindow(
@@ -1909,6 +1922,27 @@ impl Editor {
         .clamp(self.s(48), width);
         let name_width = combo_width;
         let expression_width = (combo_width * 2).min(width);
+        let mut preset_related_width = None;
+        let mut other_related_width = None;
+        let mut preview_button_width = None;
+        let set_row_state_visible = |row: &Row, visible: bool| {
+            let control = row.c(12);
+            if control.is_null() {
+                return;
+            }
+            if row.culled.get() {
+                let mask = row.shown.get();
+                row.shown.set(if visible {
+                    mask | (1 << 12)
+                } else {
+                    mask & !(1 << 12)
+                });
+            } else {
+                unsafe {
+                    ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
+                }
+            }
+        };
         let mut y = padding;
         for (index, row) in self.rows.iter().enumerate() {
             let row_top = y;
@@ -1919,15 +1953,6 @@ impl Editor {
                 y += measured(&row.field.label, &self.font, width) + gap + h * 2 + gap + self.s(12);
                 row.range.set((row_top, y));
                 continue;
-            }
-            if row.culled.replace(false) {
-                for (slot, &control) in row.controls.iter().enumerate() {
-                    if row.shown.get() & (1 << slot) != 0 {
-                        unsafe {
-                            ShowWindow(control, SW_SHOWNOACTIVATE);
-                        }
-                    }
-                }
             }
             row.positioned_scroll.set(self.scroll[1]);
             if !row.c(11).is_null() {
@@ -2010,10 +2035,19 @@ impl Editor {
                         send(row.c(0), CB_SETDROPPEDWIDTH, value_width as usize, 0);
                     }
                     y += h + gap;
-                    let related_width = (text_width(&caption(row.c(6)), &self.font) + self.s(24))
-                        .min((width - row_gap).max(2) / 2);
-                    let preview_width = (text_width(&caption(row.c(5)), &self.font) + self.s(30))
-                        .min((width - related_width - row_gap).max(1));
+                    let related_slot = if preset {
+                        &mut preset_related_width
+                    } else {
+                        &mut other_related_width
+                    };
+                    let related_width = *related_slot.get_or_insert_with(|| {
+                        (text_width(&caption(row.c(6)), &self.font) + self.s(24))
+                            .min((width - row_gap).max(2) / 2)
+                    });
+                    let preview_width = *preview_button_width.get_or_insert_with(|| {
+                        (text_width(&caption(row.c(5)), &self.font) + self.s(30))
+                            .min((width - related_width - row_gap).max(1))
+                    });
                     place(row.c(5), padding, y - self.scroll[1], preview_width, h);
                     place(
                         row.c(6),
@@ -2024,9 +2058,7 @@ impl Editor {
                     );
                     let state = caption(row.c(12));
                     let state_height = if state.is_empty() {
-                        unsafe {
-                            ShowWindow(row.c(12), SW_HIDE);
-                        }
+                        set_row_state_visible(row, false);
                         0
                     } else {
                         let state_width =
@@ -2040,9 +2072,7 @@ impl Editor {
                             state_width,
                             state_height,
                         );
-                        unsafe {
-                            ShowWindow(row.c(12), SW_SHOW);
-                        }
+                        set_row_state_visible(row, true);
                         state_height
                     };
                     y += h.max(state_height);
@@ -2132,18 +2162,14 @@ impl Editor {
             if !row.c(12).is_null() && !matches!(row.field.kind, Kind::Mapping) {
                 let state = caption(row.c(12));
                 if state.is_empty() {
-                    unsafe {
-                        ShowWindow(row.c(12), SW_HIDE);
-                    }
+                    set_row_state_visible(row, false);
                 } else {
                     let state_height =
                         measured(&state, &self.hint_font, width).max(self.hint_font.height());
                     y += self.s(2);
                     place(row.c(12), padding, y - self.scroll[1], width, state_height);
                     y += state_height;
-                    unsafe {
-                        ShowWindow(row.c(12), SW_SHOW);
-                    }
+                    set_row_state_visible(row, true);
                 }
             }
             y += self.s(12);
@@ -2292,6 +2318,11 @@ impl Editor {
             unsafe { GetParent(focus) }
         };
         let lazy = self.lazy_rows();
+        let redraw_flag = if unsafe { !GetPropW(self.panes[1], w!("LayoutBusy")).is_null() } {
+            SWP_NOREDRAW
+        } else {
+            0
+        };
         let start = self.scroll[1];
         let end = start + client.bottom;
         let mut ops: Vec<(HWND, i32, i32, u32)> = Vec::new();
@@ -2336,7 +2367,7 @@ impl Editor {
                                     | SWP_NOSIZE
                                     | SWP_NOZORDER
                                     | SWP_NOACTIVATE
-                                    | SWP_NOREDRAW
+                                    | redraw_flag
                                     | SWP_HIDEWINDOW,
                             ));
                         }
@@ -2379,7 +2410,7 @@ impl Editor {
                     (0, 0)
                 };
                 let mut flags =
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | redraw_flag;
                 if delta == 0 {
                     flags |= SWP_NOMOVE;
                 }
@@ -3472,6 +3503,7 @@ impl Editor {
                 }
                 return Ok(());
             }
+            let previous_state = caption(self.rows[index].c(12));
             set_text(
                 self.rows[index].c(12),
                 self.cfg.tr(
@@ -3503,11 +3535,16 @@ impl Editor {
                 }
                 Err(error) => self.mark_edit_error(&error),
             }
-            self.layout()?;
+            if matches!(kind, Kind::Text)
+                || previous_state != caption(self.rows[index].c(12))
+            {
+                self.layout()?;
+            }
         }
         Ok(())
     }
     fn refresh_display(&mut self) -> Result<(), String> {
+        let _redraw = RedrawGuard::new(self.panes[1]);
         DISPLAY_UPDATE.with(|flag| flag.set(false));
         self.dpi = unsafe { GetDpiForWindow(self.window.0) }.max(96) as i32;
         // Keep pending (even temporarily invalid) edits in their controls.
@@ -4782,6 +4819,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             0
         }
+        WM_SETTINGCHANGE if !crate::overlay::setting_affects_display(wp, lp) => 0,
         WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             crate::settings::theme::refresh();
             crate::settings::theme::apply(hwnd);

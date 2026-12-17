@@ -130,7 +130,7 @@ fn paint_tip_scrollbar_outline(hwnd: HWND) {
 
 /// Only these broadcasts change what the overlays draw. Environment, locale and policy
 /// notifications arrive as the same message and must not reset a visible preview.
-fn setting_affects_display(wp: WPARAM, lp: LPARAM) -> bool {
+pub(crate) fn setting_affects_display(wp: WPARAM, lp: LPARAM) -> bool {
     if matches!(
         wp as u32,
         SPI_SETWORKAREA | SPI_SETNONCLIENTMETRICS | SPI_SETICONTITLELOGFONT | SPI_SETHIGHCONTRAST
