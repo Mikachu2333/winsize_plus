@@ -845,8 +845,11 @@ impl App {
                     self.cast.follow_mouse(point, &self.cfg)?;
                 }
                 if self.preview.active() {
+                    let before = self.preview.hovered_state();
                     self.preview.follow(point, &self.cfg)?;
-                    self.selection_tip()?;
+                    if self.preview.hovered_state() != before {
+                        self.selection_tip()?;
+                    }
                 }
                 if self.cfg.mouse_enabled
                     && self.held_window.is_some()

@@ -940,7 +940,7 @@ impl Label {
         dpi: i32,
         cfg: &Config,
     ) -> Result<(), String> {
-        let image = crate::label_text::render(caption, region.width, dpi, color, cfg)?;
+        let image = crate::label_text::render_cached(caption, region.width, dpi, color, cfg)?;
         let bounds = desktop::screen(
             POINT {
                 x: region.x + region.width / 2,

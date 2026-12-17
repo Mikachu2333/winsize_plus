@@ -116,7 +116,7 @@ struct Badge {
     background: Panel,
     label: Label,
     rounded: std::cell::Cell<Option<(i32, i32, i32)>>,
-    image: label_text::Image,
+    image: std::rc::Rc<label_text::Image>,
     padding: i32,
     /// Position, opacity and color last sent to the windows. A badge is static for its
     /// whole linger period, so identical frames are not redrawn.

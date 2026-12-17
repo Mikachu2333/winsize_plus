@@ -65,27 +65,17 @@ fn with_renderer<T>(draw: impl FnOnce(&mut Renderer) -> Result<T, String>) -> Re
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Style {
     families: Vec<String>,
     points: i32,
 }
 impl Style {
-    fn new(cfg: &Config, dpi: i32) -> Self {
-        Self::fonts(&cfg.font, cfg.font_size, dpi)
-    }
-    fn fonts(font: &str, points: i32, dpi: i32) -> Self {
-        let face = fonts::system_face(dpi);
-        let length = face
-            .lfFaceName
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(32);
-        let system = String::from_utf16_lossy(&face.lfFaceName[..length]);
+    fn from_system(font: &str, points: i32, system: &str) -> Self {
         let mut families = Vec::<String>::new();
         for family in [font, "SystemFont"] {
             let family = if family.eq_ignore_ascii_case("SystemFont") {
-                &system
+                system
             } else {
                 family
             };
@@ -97,17 +87,32 @@ impl Style {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct ImageKey {
+    caption: String,
+    width: i32,
+    dpi: i32,
+    color: u32,
+    style: Style,
+}
+
 struct Renderer {
     write: IDWriteFactory2,
     draw: ID2D1Factory,
     target: Option<ID2D1DCRenderTarget>,
-    format: Option<(Style, IDWriteTextFormat)>,
+    brush: Option<(u32, ID2D1SolidColorBrush)>,
+    formats: Vec<(Style, IDWriteTextFormat)>,
+    system_faces: Vec<(i32, String)>,
+    images: Vec<(ImageKey, Rc<Image>)>,
+    epoch: u64,
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
         // Release device resources before their factories, during Session teardown.
+        self.images.clear();
+        self.brush.take();
         self.target.take();
-        self.format.take();
+        self.formats.clear();
     }
 }
 impl Renderer {
@@ -118,51 +123,132 @@ impl Renderer {
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 draw: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
                 target: None,
-                format: None,
+                brush: None,
+                formats: Vec::new(),
+                system_faces: Vec::new(),
+                images: Vec::new(),
+                epoch: desktop::display_epoch(),
             })
         }
     }
-    fn format(&mut self, style: Style) -> windows::core::Result<&IDWriteTextFormat> {
-        if self.format.as_ref().is_none_or(|(old, _)| *old != style) {
-            let family = desktop::wide(&style.families[0]);
-            let mut locale = [0u16; 85];
-            // SAFETY: null-terminated UTF-16 buffers and COM objects outlive synchronous calls.
-            unsafe {
-                GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32);
-                let format = self.write.CreateTextFormat(
-                    PCWSTR(family.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    style.points as f32 * 96.0 / 72.0,
-                    PCWSTR(locale.as_ptr()),
-                )?;
-                let builder = self.write.CreateFontFallbackBuilder()?;
-                let fallbacks: Vec<_> = style.families.iter().skip(1).map(desktop::wide).collect();
-                if !fallbacks.is_empty() {
-                    let names: Vec<_> = fallbacks.iter().map(|name| name.as_ptr()).collect();
-                    builder.AddMapping(
-                        &[DWRITE_UNICODE_RANGE {
-                            first: 0,
-                            last: 0x10ffff,
-                        }],
-                        &names,
-                        None,
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        1.0,
-                    )?;
-                }
-                builder.AddMappings(&self.write.GetSystemFontFallback()?)?;
-                format
-                    .cast::<IDWriteTextFormat1>()?
-                    .SetFontFallback(&builder.CreateFontFallback()?)?;
-                format.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)?;
-                self.format = Some((style, format));
-            }
+    fn check_epoch(&mut self) {
+        let epoch = desktop::display_epoch();
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.system_faces.clear();
+            self.images.clear();
         }
-        Ok(&self.format.as_ref().unwrap().1)
+    }
+    fn style(&mut self, font: &str, points: i32, dpi: i32) -> Style {
+        self.check_epoch();
+        let system = if let Some((_, cached)) = self.system_faces.iter().find(|(d, _)| *d == dpi) {
+            cached.clone()
+        } else {
+            let face = fonts::system_face(dpi);
+            let length = face
+                .lfFaceName
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(32);
+            let name = String::from_utf16_lossy(&face.lfFaceName[..length]);
+            if self.system_faces.len() >= 8 {
+                self.system_faces.remove(0);
+            }
+            self.system_faces.push((dpi, name.clone()));
+            name
+        };
+        Style::from_system(font, points, &system)
+    }
+    fn format(&mut self, style: &Style) -> windows::core::Result<IDWriteTextFormat> {
+        if let Some(pos) = self.formats.iter().position(|(old, _)| old == style) {
+            let last = self.formats.len() - 1;
+            if pos != last {
+                let item = self.formats.remove(pos);
+                self.formats.push(item);
+            }
+            return Ok(self.formats.last().unwrap().1.clone());
+        }
+        let family = desktop::wide(&style.families[0]);
+        let mut locale = [0u16; 85];
+        // SAFETY: null-terminated UTF-16 buffers and COM objects outlive synchronous calls.
+        unsafe {
+            GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32);
+            let format = self.write.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                style.points as f32 * 96.0 / 72.0,
+                PCWSTR(locale.as_ptr()),
+            )?;
+            let builder = self.write.CreateFontFallbackBuilder()?;
+            let fallbacks: Vec<_> = style.families.iter().skip(1).map(desktop::wide).collect();
+            if !fallbacks.is_empty() {
+                let names: Vec<_> = fallbacks.iter().map(|name| name.as_ptr()).collect();
+                builder.AddMapping(
+                    &[DWRITE_UNICODE_RANGE {
+                        first: 0,
+                        last: 0x10ffff,
+                    }],
+                    &names,
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    1.0,
+                )?;
+            }
+            builder.AddMappings(&self.write.GetSystemFontFallback()?)?;
+            format
+                .cast::<IDWriteTextFormat1>()?
+                .SetFontFallback(&builder.CreateFontFallback()?)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER)?;
+            if self.formats.len() >= 8 {
+                self.formats.remove(0);
+            }
+            self.formats.push((style.clone(), format.clone()));
+            Ok(format)
+        }
+    }
+    fn render_cached(
+        &mut self,
+        caption: &str,
+        width: i32,
+        dpi: i32,
+        color: u32,
+        style: Style,
+    ) -> Result<Rc<Image>, String> {
+        self.check_epoch();
+        if let Some(pos) = self.images.iter().position(|(key, _)| {
+            key.width == width
+                && key.dpi == dpi
+                && key.color == color
+                && key.caption == caption
+                && key.style == style
+        }) {
+            let last = self.images.len() - 1;
+            if pos != last {
+                let entry = self.images.remove(pos);
+                self.images.push(entry);
+            }
+            return Ok(Rc::clone(&self.images.last().unwrap().1));
+        }
+        let image = Rc::new(self.render(caption, width, dpi, color, &style)?);
+        const MAX_IMAGES: usize = 32;
+        if self.images.len() >= MAX_IMAGES {
+            self.images.remove(0);
+        }
+        self.images.push((
+            ImageKey {
+                caption: caption.to_owned(),
+                width,
+                dpi,
+                color,
+                style,
+            },
+            Rc::clone(&image),
+        ));
+        Ok(image)
     }
     fn render(
         &mut self,
@@ -170,10 +256,10 @@ impl Renderer {
         width: i32,
         dpi: i32,
         color: u32,
-        style: Style,
+        style: &Style,
     ) -> Result<Image, String> {
         let scale = dpi.max(1) as f32 / 96.0;
-        let format = self.format(style).map_err(|e| e.to_string())?.clone();
+        let format = self.format(style).map_err(|e| e.to_string())?;
         let units: Vec<u16> = caption.encode_utf16().collect();
         // SAFETY: layout and drawing use owned buffers and resources on this UI thread.
         unsafe {
@@ -216,6 +302,7 @@ impl Renderer {
             let mut attempt = 0;
             loop {
                 if self.target.is_none() {
+                    self.brush.take();
                     self.target = Some(
                         self.draw
                             .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -232,25 +319,35 @@ impl Renderer {
                     );
                 }
                 let target = self.target.as_ref().unwrap();
+                let brush_needs_update = self.brush.as_ref().is_none_or(|(c, _)| *c != color);
+                if brush_needs_update {
+                    let color_f = D2D1_COLOR_F {
+                        r: (color & 255) as f32 / 255.0,
+                        g: ((color >> 8) & 255) as f32 / 255.0,
+                        b: ((color >> 16) & 255) as f32 / 255.0,
+                        a: 1.0,
+                    };
+                    if let Some((cached_color, brush)) = self.brush.as_mut() {
+                        brush.SetColor(&color_f);
+                        *cached_color = color;
+                    } else {
+                        let brush = target
+                            .CreateSolidColorBrush(&color_f, None)
+                            .map_err(|e| e.to_string())?;
+                        self.brush = Some((color, brush));
+                    }
+                }
+                let brush = &self.brush.as_ref().unwrap().1;
                 let result = (|| -> windows::core::Result<()> {
                     target.BindDC(HDC(image.dc), &bounds)?;
                     target.SetDpi(dpi as f32, dpi as f32);
                     target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    let brush = target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: (color & 255) as f32 / 255.0,
-                            g: ((color >> 8) & 255) as f32 / 255.0,
-                            b: ((color >> 16) & 255) as f32 / 255.0,
-                            a: 1.0,
-                        },
-                        None,
-                    )?;
                     target.BeginDraw();
                     target.Clear(Some(&D2D1_COLOR_F::default()));
                     target.DrawTextLayout(
                         Vector2::new(left as f32 / scale, top as f32 / scale),
                         &layout,
-                        &brush,
+                        brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                     target.EndDraw(None, None)
@@ -258,6 +355,7 @@ impl Renderer {
                 match result {
                     Ok(()) => break,
                     Err(error) => {
+                        self.brush.take();
                         self.target = None; // Discard device resources; recreate on retry/next call.
                         if error.code() == D2DERR_RECREATE_TARGET && attempt == 0 {
                             attempt += 1;
@@ -361,22 +459,32 @@ pub fn render(
     color: u32,
     cfg: &Config,
 ) -> Result<Image, String> {
-    with_renderer(|renderer| renderer.render(caption, width, dpi, color, Style::new(cfg, dpi)))
+    with_renderer(|renderer| {
+        let style = renderer.style(&cfg.font, cfg.font_size, dpi);
+        renderer.render(caption, width, dpi, color, &style)
+    })
+}
+pub(crate) fn render_cached(
+    caption: &str,
+    width: i32,
+    dpi: i32,
+    color: u32,
+    cfg: &Config,
+) -> Result<Rc<Image>, String> {
+    with_renderer(|renderer| {
+        let style = renderer.style(&cfg.font, cfg.font_size, dpi);
+        renderer.render_cached(caption, width, dpi, color, style)
+    })
 }
 pub fn annotation(
     caption: &str,
     width: i32,
     dpi: i32,
     cfg: &crate::config::CastStyle,
-) -> Result<Image, String> {
+) -> Result<Rc<Image>, String> {
     with_renderer(|renderer| {
-        renderer.render(
-            caption,
-            width,
-            dpi,
-            cfg.foreground,
-            Style::fonts(&cfg.font, cfg.font_size, dpi),
-        )
+        let style = renderer.style(&cfg.font, cfg.font_size, dpi);
+        renderer.render_cached(caption, width, dpi, cfg.foreground, style)
     })
 }
 

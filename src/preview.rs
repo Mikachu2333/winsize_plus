@@ -579,6 +579,9 @@ impl Preview {
             self.base.show(desktop::desktop());
         }
     }
+    pub fn hovered_state(&self) -> (Option<usize>, Option<(usize, usize)>) {
+        (self.selected, self.candidate_position())
+    }
     fn highlight(&mut self, selected: Option<usize>, cfg: &Config) -> Result<(), String> {
         if self.selected == selected {
             return Ok(());
@@ -589,13 +592,13 @@ impl Preview {
             return Ok(());
         }
         self.paint_pending = false;
-        self.highlight.hide();
-        self.candidate_outline.hide();
-        for panel in &self.overlaps {
-            panel.hide();
-        }
-        self.label.hide();
-        if !self.painting {
+        if !self.painting || selected.is_none() {
+            self.highlight.hide();
+            self.candidate_outline.hide();
+            for panel in &self.overlaps {
+                panel.hide();
+            }
+            self.label.hide();
             return Ok(());
         }
         if let Some(index) = selected {
@@ -611,6 +614,7 @@ impl Preview {
             while self.overlaps.len() + 1 < group.len() {
                 self.overlaps.push(Panel::new()?);
             }
+            let mut shown_overlaps = 0;
             for (index, panel) in group
                 .iter()
                 .copied()
@@ -626,6 +630,10 @@ impl Preview {
                     },
                 );
                 panel.show(self.regions[index].rect);
+                shown_overlaps += 1;
+            }
+            for panel in self.overlaps.iter().skip(shown_overlaps) {
+                panel.hide();
             }
             let region = &self.regions[index];
             let dpi = region.dpi;
@@ -655,6 +663,8 @@ impl Preview {
                 self.candidate_outline
                     .style(unsafe { GetSysColor(COLOR_HIGHLIGHT) }, 255);
                 self.candidate_outline.show(desktop);
+            } else {
+                self.candidate_outline.hide();
             }
             let label = if self.interactive {
                 cfg.region_caption(&region.name)
