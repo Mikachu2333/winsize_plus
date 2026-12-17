@@ -261,18 +261,25 @@ fn run(shared: Arc<Shared>) {
                             y: point.1,
                         },
                     );
-                    if applied.is_ok()
-                        && request.top.is_some()
-                        && let Ok(top) = desktop::topmost(hwnd as HWND)
-                    {
-                        notice = Some(
-                            if top {
-                                cfg.tr("Always on top enabled", "已置顶")
+                    if applied.is_ok() {
+                        if request.top.is_some()
+                            && let Ok(top) = desktop::topmost(hwnd as HWND)
+                        {
+                            notice = Some(
+                                if top {
+                                    cfg.tr("Always on top enabled", "已置顶")
+                                } else {
+                                    cfg.tr("Always on top disabled", "已取消置顶")
+                                }
+                                .to_owned(),
+                            );
+                        } else if let Some(opacity) = request.opacity {
+                            notice = Some(if cfg.zh {
+                                format!("不透明度：{opacity}%")
                             } else {
-                                cfg.tr("Always on top disabled", "已取消置顶")
-                            }
-                            .to_owned(),
-                        );
+                                format!("Opacity: {opacity}%")
+                            });
+                        }
                     }
                     applied
                 }

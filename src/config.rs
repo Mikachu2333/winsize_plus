@@ -224,6 +224,7 @@ pub const ACTIONS: &[&str] = &[
     "keycast",
     "centerwindow",
     "fullscreen",
+    "opacity",
 ];
 pub const ALIASES: &[(&str, &str)] = &[
     ("ver", "version"),
@@ -640,6 +641,7 @@ impl Config {
                 "command" => self.tr("run command", "运行指令"),
                 "fullscreen" => self.tr("maximize window", "最大化窗口"),
                 "centerwindow" => self.tr("center window", "居中窗口"),
+                "opacity" => self.tr("set window opacity", "设置窗口不透明度"),
                 "version" => self.tr("version", "版本"),
                 "restart" => self.tr("restart", "重启"),
                 "quit" => self.tr("exit", "退出"),
@@ -2539,6 +2541,10 @@ My = "Center"
         for key in ["F12", "Insert", ","] {
             assert!(text.contains(&format!("Alt + {key} =")));
         }
+        doc["keys"]["O"] = value("Opacity");
+        assert!(Config::parse(&doc).unwrap().help_text().contains("Alt + O = set window opacity"));
+        doc["general"]["language"] = value("zh-CN");
+        assert!(Config::parse(&doc).unwrap().help_text().contains("Alt + O = 设置窗口不透明度"));
     }
     #[test]
     fn help_groups_regions_in_keyboard_order_then_crosshair_then_other_actions() {

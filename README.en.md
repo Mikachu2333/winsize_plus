@@ -23,7 +23,7 @@ Run `winsizep.exe`. Open Settings or pause input capture from the tray menu.
 | Middle click / F | Center / maximize |
 | P / L | Toggle always on top / crosshair |
 | M / K | Toggle mouse / keyboard annotations |
-| Grave key | Enter a region, layout or command (e.g. `cross` for crosshair) in the floating tip bar; commands take precedence over conflicting region shortcuts |
+| Grave key | Enter a region, layout or command (e.g. `cross` for crosshair, `opacity 80` for window opacity) in the floating tip bar; commands take precedence over conflicting region shortcuts |
 | H | Show the current shortcut help |
 
 Use these actions after Alt activation. Customize shortcuts, mouse buttons, regions and the UI font in Settings. Dropdowns support search, and changes save automatically. See tray Help and the setting descriptions for details.

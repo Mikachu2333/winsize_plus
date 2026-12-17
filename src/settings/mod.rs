@@ -1641,7 +1641,7 @@ impl Editor {
                         "",
                         WS_VSCROLL | WS_TABSTOP,
                     )?;
-                    populate(
+                    populate_actions(
                         row.c(0),
                         &row.options,
                         &text,
@@ -3075,7 +3075,7 @@ impl Editor {
                     .and_then(Item::as_str)
                     .unwrap_or("");
                 row.options = options;
-                populate(row.c(0), &row.options, selected, height);
+                populate_actions(row.c(0), &row.options, selected, height);
             }
         }
     }
@@ -3953,6 +3953,24 @@ fn populate(hwnd: HWND, options: &[(String, String)], selected: &str, height: i3
     crate::settings::combo::populate(hwnd, options, selected);
     // Index 0 is a dropdown row. The closed selection height is owned by layout();
     // setting it here makes the box taller than the row and covers the control below.
+    send(hwnd, CB_SETITEMHEIGHT, 0, height as isize);
+}
+fn action_terms(options: &[(String, String)]) -> Vec<String> {
+    options
+        .iter()
+        .map(|(value, label)| {
+            let mut term = format!("{value} {label}");
+            let action = config::command_name(value);
+            for alias in crate::settings::search::action_aliases(&action) {
+                term.push(' ');
+                term.push_str(alias);
+            }
+            term.to_lowercase()
+        })
+        .collect()
+}
+fn populate_actions(hwnd: HWND, options: &[(String, String)], selected: &str, height: i32) {
+    crate::settings::combo::populate_with_terms(hwnd, options, action_terms(options), selected);
     send(hwnd, CB_SETITEMHEIGHT, 0, height as isize);
 }
 fn rename_entry(table: &mut toml_edit::Table, old: &str, new: &str) {

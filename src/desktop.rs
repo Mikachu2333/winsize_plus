@@ -1136,6 +1136,102 @@ fn set_topmost(hwnd: HWND, mode: Switch) -> Result<bool, String> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+fn opacity_alpha(percent: u8) -> u8 {
+    ((u32::from(percent) * 255 + 50) / 100) as u8
+}
+fn set_opacity(hwnd: HWND, percent: u8) -> Result<(), String> {
+    if !(1..=100).contains(&percent) {
+        return Err("Opacity must be between 1 and 100 / 不透明度必须在 1 到 100 之间".into());
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Err("Window unresponsive / 窗口无响应".into());
+    }
+    // SAFETY: hwnd is a validated top-level window. Extended style and layered attributes
+    // are read and updated only through Win32 APIs, and WS_EX_LAYERED is restored on failure.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if ex_style == 0 && GetLastError() != ERROR_SUCCESS {
+            return Err(err());
+        }
+        let layered = ex_style as u32 & WS_EX_LAYERED != 0;
+        if percent == 100 {
+            if !layered {
+                return Ok(());
+            }
+            let mut key = 0;
+            let mut alpha = 0;
+            let mut flags = 0;
+            if GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) == 0 {
+                // Windows using UpdateLayeredWindow (per-pixel alpha) do not expose LWA_*
+                // attributes; leave their layering style intact.
+                return Ok(());
+            }
+            if flags & LWA_COLORKEY != 0 {
+                return check(SetLayeredWindowAttributes(
+                    hwnd,
+                    key,
+                    255,
+                    flags | LWA_ALPHA,
+                ));
+            }
+            check(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))?;
+            SetLastError(ERROR_SUCCESS);
+            let previous = SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                (ex_style as u32 & !WS_EX_LAYERED) as i32,
+            );
+            if previous == 0 && GetLastError() != ERROR_SUCCESS {
+                return Err(err());
+            }
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                null_mut(),
+                RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+            return Ok(());
+        }
+        let alpha = opacity_alpha(percent);
+        if !layered {
+            SetLastError(ERROR_SUCCESS);
+            let previous = SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                (ex_style as u32 | WS_EX_LAYERED) as i32,
+            );
+            if previous == 0 && GetLastError() != ERROR_SUCCESS {
+                return Err(err());
+            }
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED == 0 {
+                return Err(
+                    "Target window refused opacity change / 目标窗口拒绝更改不透明度".into(),
+                );
+            }
+            if let Err(error) = check(SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)) {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let mut key = 0;
+        let mut current = 0;
+        let mut flags = 0;
+        if GetLayeredWindowAttributes(hwnd, &mut key, &mut current, &mut flags) != 0
+            && flags & LWA_COLORKEY != 0
+        {
+            check(SetLayeredWindowAttributes(
+                hwnd,
+                key,
+                alpha,
+                flags | LWA_ALPHA,
+            ))
+        } else {
+            check(SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA))
+        }
+    }
+}
 pub fn apply(
     hwnd: HWND,
     req: &Request,
@@ -1146,7 +1242,9 @@ pub fn apply(
     if !eligible(hwnd) {
         return Err(cfg.tr("No window", "无可操作的窗口").into());
     }
-    if (req.geometry() || req.top.is_some()) && !crate::security::can_control_window(hwnd) {
+    if (req.geometry() || req.top.is_some() || req.opacity.is_some())
+        && !crate::security::can_control_window(hwnd)
+    {
         return Err(cfg
             .tr(
                 "Window permissions are higher or unavailable",
@@ -1160,7 +1258,7 @@ pub fn apply(
         .is_some_and(|id| excluded_or_unknown(id, &cfg.exclusions));
     if excluded
         && req.ignore.is_none_or(|mode| mode.value(true))
-        && (req.geometry() || req.top.is_some())
+        && (req.geometry() || req.top.is_some() || req.opacity.is_some())
     {
         return Err(cfg.tr("Excluded window", "窗口已排除").into());
     }
@@ -1174,6 +1272,9 @@ pub fn apply(
     if let Some(mode) = req.top {
         let state = set_topmost(hwnd, mode)?;
         crate::topmost_marker::record(hwnd, state)?;
+    }
+    if let Some(opacity) = req.opacity {
+        set_opacity(hwnd, opacity)?;
     }
     if let (Some(mode), Some(id)) = (req.ignore, id) {
         if id.name.is_empty() {
@@ -1562,6 +1663,78 @@ mod tests {
                 ..frame
             }
         );
+    }
+    #[test]
+    fn opacity_sets_layered_alpha_and_restores_non_layered_state_at_100() {
+        assert_eq!(opacity_alpha(1), 3);
+        assert_eq!(opacity_alpha(50), 128);
+        assert_eq!(opacity_alpha(99), 252);
+        assert_eq!(opacity_alpha(100), 255);
+        assert!(set_opacity(null_mut(), 0).is_err());
+        assert!(set_opacity(null_mut(), 101).is_err());
+
+        let window = TopmostWindow::new(false, std::time::Duration::ZERO);
+        // Setting 100% on a non-layered window leaves it non-layered.
+        set_opacity(window.hwnd, 100).unwrap();
+        assert_eq!(
+            unsafe { GetWindowLongW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED,
+            0
+        );
+        // Setting 1..99 adds WS_EX_LAYERED and sets the corresponding LWA_ALPHA.
+        set_opacity(window.hwnd, 50).unwrap();
+        assert_ne!(
+            unsafe { GetWindowLongW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED,
+            0
+        );
+        let (mut key, mut alpha, mut flags) = (0, 0, 0);
+        assert_ne!(
+            unsafe { GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags) },
+            0
+        );
+        assert_eq!((alpha, flags), (128, LWA_ALPHA));
+        // Updating while already layered updates the alpha cleanly.
+        set_opacity(window.hwnd, 1).unwrap();
+        assert_ne!(
+            unsafe { GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags) },
+            0
+        );
+        assert_eq!((alpha, flags), (3, LWA_ALPHA));
+        // Restoring to 100% clears WS_EX_LAYERED on alpha-only layered windows.
+        set_opacity(window.hwnd, 100).unwrap();
+        assert_eq!(
+            unsafe { GetWindowLongW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED,
+            0
+        );
+        // Color-key layered windows keep WS_EX_LAYERED and their color key at both <100 and 100.
+        unsafe {
+            SetWindowLongW(window.hwnd, GWL_EXSTYLE, WS_EX_LAYERED as i32);
+            check(SetLayeredWindowAttributes(
+                window.hwnd,
+                0x0012_3456,
+                255,
+                LWA_COLORKEY | LWA_ALPHA,
+            ))
+            .unwrap();
+        }
+        set_opacity(window.hwnd, 80).unwrap();
+        assert_ne!(
+            unsafe { GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags) },
+            0
+        );
+        assert_eq!(
+            (key, alpha, flags),
+            (0x0012_3456, opacity_alpha(80), LWA_COLORKEY | LWA_ALPHA)
+        );
+        set_opacity(window.hwnd, 100).unwrap();
+        assert_ne!(
+            unsafe { GetWindowLongW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED,
+            0
+        );
+        assert_ne!(
+            unsafe { GetLayeredWindowAttributes(window.hwnd, &mut key, &mut alpha, &mut flags) },
+            0
+        );
+        assert_eq!((key, alpha, flags), (0x0012_3456, 255, LWA_COLORKEY | LWA_ALPHA));
     }
 }
 

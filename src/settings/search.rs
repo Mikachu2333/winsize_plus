@@ -475,7 +475,7 @@ fn aliases(_: usize, section: &str, key: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
-fn action_aliases(action: &str) -> &'static [&'static str] {
+pub(crate) fn action_aliases(action: &str) -> &'static [&'static str] {
     match action {
         "top" => &["置顶", "固定窗口", "钉住", "最上层", "always on top", "pin"],
         "ignore" => &["忽略", "排除", "禁止操作", "exclude"],
@@ -496,6 +496,17 @@ fn action_aliases(action: &str) -> &'static [&'static str] {
         "borders" => &["分区框线", "标识框线", "框线"],
         "reload" => &["重新加载", "配置重载", "读取配置"],
         "settings" => &["设置", "配置", "preferences"],
+        "opacity" => &[
+            "透明度",
+            "不透明度",
+            "窗口透明度",
+            "窗口不透明度",
+            "半透明",
+            "透明",
+            "alpha",
+            "transparency",
+            "opacity",
+        ],
         _ => &[],
     }
 }
@@ -669,5 +680,27 @@ mod tests {
                 .any(|&i| index.entries[i].target == Target::Axis(3))
         );
         assert!(matches(&index, "提示 字型", 0, "ui", "font"));
+    }
+    #[test]
+    fn opacity_action_is_searchable_by_transparency_in_settings_and_action_combos() {
+        let mut doc = config::help().parse::<DocumentMut>().unwrap();
+        doc["keys"]["O"] = toml_edit::value("Opacity");
+        doc["commands"]["Alpha"] = toml_edit::value("Opacity");
+        let index = Index::build(&doc).unwrap();
+        for query in ["transparency", "透明度", "不透明度", "alpha", "opacity"] {
+            assert!(matches(&index, query, 4, "keys", "O"), "{query}");
+            assert!(matches(&index, query, 4, "commands", "Alpha"), "{query}");
+        }
+        assert!(action_aliases("opacity").contains(&"transparency"));
+        let cfg = Config::parse(&doc).unwrap();
+        let options = schema::actions(&cfg);
+        let terms = crate::settings::action_terms(&options);
+        for query in ["transparency", "透明度", "不透明度", "opacity"] {
+            let found = crate::settings::combo::matching(&terms, query);
+            assert!(
+                found.iter().any(|&index| options[index].0 == "Opacity"),
+                "{query}"
+            );
+        }
     }
 }

@@ -461,13 +461,16 @@ impl App {
                 self.hide = None;
                 self.overlay.tip(&self.cfg.help_text(), &self.cfg)
             }
-            "command" => {
+            "command" | "opacity" => {
                 self.close_prompt_without_focus();
                 self.hide = None;
                 let surface = self.overlay.command_surface(&self.cfg)?;
                 self.prompt =
                     match crate::command_prompt::Prompt::attach(surface, &self.cfg, self.window) {
                         Ok(prompt) => {
+                            if action == "opacity" {
+                                prompt.prefill("opacity ");
+                            }
                             input::native_text(prompt.window);
                             Some(prompt)
                         }
@@ -620,6 +623,14 @@ impl App {
         match command {
             crate::command_prompt::Command::Action(action) => self.act(&action),
             crate::command_prompt::Command::Layout(_) => self.finish_selection(rect),
+            crate::command_prompt::Command::Opacity(opacity) => self.apply_geometry(
+                self.window,
+                Request {
+                    opacity: Some(opacity),
+                    ..Default::default()
+                },
+                desktop::cursor()?,
+            ),
         }
     }
     fn event(&mut self, msg: MSG) -> Result<(), String> {
@@ -1521,6 +1532,38 @@ mod tests {
         .unwrap();
         assert_eq!(app.overlay.tip_text(), notice);
         app.act("pause").unwrap();
+    }
+
+    #[test]
+    #[ignore = "opens a temporary command prompt to verify the opacity shortcut prefills and validates input"]
+    fn opacity_action_prefills_prompt_and_rejects_bare_submit() {
+        let _hooks = input::Hooks::escape_only().unwrap();
+        let mut app = test_app();
+        app.cfg.zh = true;
+        app.window = unsafe { GetForegroundWindow() };
+        app.act("opacity").unwrap();
+        let prompt = app.prompt.as_ref().unwrap();
+        assert_eq!(prompt.text(), "opacity ");
+        let edit = unsafe { GetDlgItem(prompt.window, 1) };
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(
+                edit,
+                windows_sys::Win32::UI::Controls::EM_GETSEL,
+                (&mut start as *mut u32) as usize,
+                (&mut end as *mut u32) as isize,
+            );
+        }
+        assert_eq!((start, end), (8, 8));
+        // Submitting bare "opacity " keeps the prompt open with a usage error.
+        app.submit_prompt().unwrap();
+        assert!(app.prompt.is_some());
+        let status = unsafe { GetDlgItem(app.prompt.as_ref().unwrap().window, 2) };
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(status, buf.as_mut_ptr(), buf.len() as i32) };
+        let message = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        assert!(message.contains("opacity 1-100"), "{message}");
+        app.close_prompt_without_focus();
     }
 
     #[test]

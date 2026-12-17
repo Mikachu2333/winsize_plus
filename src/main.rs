@@ -403,7 +403,7 @@ fn execute(args: &[String]) -> Result<(), String> {
         ["--version"] => println!("{}", identity::VERSION_TEXT),
         ["--help"] => {
             println!(
-                "{}\n\nwinsizep --pid 123 --preset Center\nwinsizep --name notepad.exe --size 900,600\nwinsizep --stdin [shared options]\n--settings  --check  --version",
+                "{}\n\nwinsizep --pid 123 --preset Center\nwinsizep --name notepad.exe --size 900,600 --opacity 80\nwinsizep --stdin [shared options]\n--settings  --check  --version",
                 config::load(&path, None)?.console_help_text()
             );
         }

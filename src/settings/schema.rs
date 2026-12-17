@@ -110,6 +110,7 @@ pub fn option(cfg: &Config, context: ChoiceContext, value: &str) -> String {
         (Action, "settings") => ("Open settings", "打开设置"),
         (Action, "mousecast") => ("Toggle mouse annotations", "开启 / 关闭鼠标标注"),
         (Action, "keycast") => ("Toggle keyboard annotations", "开启 / 关闭键盘标注"),
+        (Action, "opacity") => ("Set window opacity (1–100)", "设置窗口不透明度（1–100）"),
         (Position, "bottom-left") => ("Bottom left", "左下"),
         (Position, "bottom-right") => ("Bottom right", "右下"),
         (Position, "top-left") => ("Top left", "左上"),
@@ -866,7 +867,7 @@ mod tests {
         doc["tip"]["opacity"] = toml_edit::value(120);
         doc["tip"]["font_opacity"] = toml_edit::value(120);
         doc["regions"]["font_opacity"] = toml_edit::value(120);
-        doc["presets"]["opacity"] = toml_edit::value("0|0|50sw|50sh");
+        doc["presets"]["font_opacity"] = toml_edit::value("0|0|50sw|50sh");
         let cfg = Config::parse(&doc).unwrap();
         let tips = fields(1, 0, &cfg, &doc);
         assert_eq!(
@@ -885,7 +886,7 @@ mod tests {
         assert!(
             regions
                 .iter()
-                .any(|field| field.section == "presets" && field.key == "opacity")
+                .any(|field| field.section == "presets" && field.key == "font_opacity")
         );
         let outline = fields(3, 0, &cfg, &doc);
         assert_eq!(

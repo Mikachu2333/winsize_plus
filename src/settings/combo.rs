@@ -138,7 +138,7 @@ fn paint_edit_padding(combo: HWND, print_dc: HDC) {
         }
     }
 }
-fn matching(options: &[String], query: &str) -> Vec<usize> {
+pub(crate) fn matching(options: &[String], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     let words: Vec<_> = query.split_whitespace().collect();
     options
@@ -176,17 +176,25 @@ pub fn attach(combo: HWND, zh: bool) {
     }
 }
 pub fn populate(combo: HWND, options: &[(String, String)], selected: &str) {
+    let terms = options
+        .iter()
+        .map(|(value, label)| format!("{value} {label}").to_lowercase())
+        .collect();
+    populate_with_terms(combo, options, terms, selected);
+}
+pub fn populate_with_terms(
+    combo: HWND,
+    options: &[(String, String)],
+    terms: Vec<String>,
+    selected: &str,
+) {
+    debug_assert_eq!(options.len(), terms.len());
     SEARCHES.with_borrow_mut(|all| {
         all.insert(
             combo as usize,
             Search {
                 options: Rc::new(options.to_vec()),
-                terms: Rc::new(
-                    options
-                        .iter()
-                        .map(|(value, label)| format!("{value} {label}").to_lowercase())
-                        .collect(),
-                ),
+                terms: Rc::new(terms),
                 visible: None,
                 restored: false,
                 committed: options

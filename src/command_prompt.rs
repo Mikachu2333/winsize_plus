@@ -23,6 +23,15 @@ use windows_sys::{
 pub enum Command {
     Action(String),
     Layout(Layout),
+    Opacity(u8),
+}
+
+fn opacity_error(cfg: &Config) -> String {
+    cfg.tr(
+        "Use: opacity 1-100 (100 is opaque; 0 is not allowed)",
+        "用法：opacity 1-100（100 为不透明，0 不可用）",
+    )
+    .into()
 }
 
 pub fn parse(text: &str, cfg: &Config) -> Result<Command, String> {
@@ -48,8 +57,25 @@ pub fn parse(text: &str, cfg: &Config) -> Result<Command, String> {
         });
     }
     let action = cfg.action(text);
+    if action == "opacity" {
+        return Err(opacity_error(cfg));
+    }
     if crate::config::ACTIONS.contains(&action.as_str()) || cfg.presets.contains_key(&action) {
         return Ok(Command::Action(action));
+    }
+    if let Some((head, tail)) = name.rsplit_once(char::is_whitespace) {
+        let head = head.trim_end();
+        let tail = tail.trim_start();
+        if cfg.action(head) == "opacity" {
+            return crate::cli::parse_opacity(tail)
+                .map(Command::Opacity)
+                .ok_or_else(|| opacity_error(cfg));
+        }
+    }
+    if let Some((first, _)) = name.split_once(char::is_whitespace)
+        && cfg.action(first) == "opacity"
+    {
+        return Err(opacity_error(cfg));
     }
     // Commands take precedence above; only non-conflicting region shortcuts fall back here.
     if let Some(vk) = crate::config::vk(text)
@@ -307,6 +333,15 @@ impl Prompt {
             let mut text = vec![0; GetWindowTextLengthW(self.edit).max(0) as usize + 1];
             let n = GetWindowTextW(self.edit, text.as_mut_ptr(), text.len() as i32);
             String::from_utf16_lossy(&text[..n.max(0) as usize])
+        }
+    }
+    pub fn prefill(&self, text: &str) {
+        // SAFETY: self.edit is a live child edit owned by this prompt on the UI thread.
+        unsafe {
+            SetWindowTextW(self.edit, desktop::wide(text).as_ptr());
+            let end = text.encode_utf16().count();
+            SendMessageW(self.edit, EM_SETSEL, end, end as isize);
+            SetFocus(self.edit);
         }
     }
     pub fn error(&self, text: &str) {
@@ -866,6 +901,51 @@ mod tests {
         doc["commands"]["G"] = toml_edit::value("Guide");
         let conflicting = Config::parse(&doc).unwrap();
         assert!(matches!(parse("G",&conflicting).unwrap(), Command::Action(a) if a == "guide"));
+    }
+    #[test]
+    fn opacity_command_only_accepts_space_separated_integers_from_1_to_100() {
+        let mut doc = crate::config::help()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        doc["commands"]["trans"] = toml_edit::value("Opacity");
+        doc["commands"]["set alpha"] = toml_edit::value("Opacity");
+        let cfg = Config::parse(&doc).unwrap();
+        for (input, expected) in [
+            ("opacity 1", 1),
+            ("opacity 50", 50),
+            ("opacity 100", 100),
+            ("OPACITY 75", 75),
+            ("  opacity   80  ", 80),
+            ("ｏｐａｃｉｔｙ　９０", 90),
+            ("trans 65", 65),
+            ("set alpha 40", 40),
+        ] {
+            assert!(
+                matches!(parse(input, &cfg), Ok(Command::Opacity(value)) if value == expected),
+                "{input:?}"
+            );
+        }
+        for invalid in [
+            "opacity",
+            "opacity ",
+            "trans",
+            "set alpha",
+            "opacity 0",
+            "opacity 101",
+            "opacity -10",
+            "opacity +50",
+            "opacity 50%",
+            "opacity 0.5",
+            "opacity abc",
+            "opacity=100",
+            "opacity:100",
+            "opacity100",
+            "opacity 50 60",
+            "trans 0",
+            "trans=50",
+        ] {
+            assert!(parse(invalid, &cfg).is_err(), "{invalid:?}");
+        }
     }
     #[test]
     fn prompt_height_fits_status_box_at_small_fonts_and_high_dpi() {

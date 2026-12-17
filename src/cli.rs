@@ -32,8 +32,19 @@ pub struct Request {
     pub preset: Option<String>,
     pub top: Option<Switch>,
     pub ignore: Option<Switch>,
+    pub opacity: Option<u8>,
     pub center: bool,
     pub fullscreen: bool,
+}
+
+pub fn parse_opacity(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u8>()
+        .ok()
+        .filter(|value| (1..=100).contains(value))
 }
 
 impl Request {
@@ -143,6 +154,13 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                         .map_err(|_| bad())?,
                 )
             }
+            "--opacity" => {
+                req.opacity = Some(
+                    args.pop_front()
+                        .and_then(parse_opacity)
+                        .ok_or_else(bad)?,
+                );
+            }
             "--name" | "--class" | "--title" | "--preset" => {
                 let value = args
                     .pop_front()
@@ -167,7 +185,7 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
             _ => return Err(format!("Unknown option / 未知参数: {key}")),
         }
     }
-    if !req.geometry() && req.top.is_none() && req.ignore.is_none() {
+    if !req.geometry() && req.top.is_none() && req.ignore.is_none() && req.opacity.is_none() {
         return Err("Specify an action / 请提供操作参数 (--help)".into());
     }
     Ok(req)
@@ -274,6 +292,42 @@ mod tests {
         assert!(super::split("--title \"broken").is_err());
         for text in [r"C:\path\", "a\"b", "中文 文档"] {
             assert_eq!(super::split(&crate::quote_argument(text)).unwrap(), [text]);
+        }
+    }
+    #[test]
+    fn opacity_option_accepts_integers_from_1_to_100_only() {
+        for (args, expected) in [
+            (vec!["--opacity", "1"], 1),
+            (vec!["--opacity", "100"], 100),
+            (vec!["--opacity=75"], 75),
+            (vec!["--OPACITY", "50"], 50),
+        ] {
+            let request =
+                super::parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).unwrap();
+            assert_eq!(request.opacity, Some(expected));
+        }
+        let combined = super::parse(
+            &["--pid", "42", "--preset", "Center", "--opacity", "85"].map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(combined.target.pid, Some(42));
+        assert_eq!(combined.preset.as_deref(), Some("Center"));
+        assert_eq!(combined.opacity, Some(85));
+        for invalid in [
+            vec!["--opacity"],
+            vec!["--opacity="],
+            vec!["--opacity", "0"],
+            vec!["--opacity", "101"],
+            vec!["--opacity", "-10"],
+            vec!["--opacity", "+50"],
+            vec!["--opacity", "50%"],
+            vec!["--opacity", "0.5"],
+            vec!["--opacity", "abc"],
+        ] {
+            assert!(
+                super::parse(&invalid.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).is_err(),
+                "{invalid:?}"
+            );
         }
     }
 }
