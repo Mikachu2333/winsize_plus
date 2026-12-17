@@ -34,8 +34,14 @@ fn opacity_error(cfg: &Config) -> String {
     .into()
 }
 
+fn strip_trailing_whitespace(text: &str) -> &str {
+    text.trim_end_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+    })
+}
+
 pub fn parse(text: &str, cfg: &Config) -> Result<Command, String> {
-    let text = text.trim();
+    let text = strip_trailing_whitespace(text).trim();
     if text.is_empty() {
         return Err(cfg
             .tr(
@@ -93,8 +99,6 @@ pub fn parse(text: &str, cfg: &Config) -> Result<Command, String> {
 struct Appearance {
     family: String,
     points: i32,
-    bold: bool,
-    italic: bool,
     font: Font,
     theme: String,
     colors: [u32; 4],
@@ -147,18 +151,10 @@ impl Prompt {
     }
     fn attach_inner(window: HWND, cfg: &Config, target: HWND) -> Result<Self, String> {
         let screen = desktop::screen(desktop::cursor()?, 0)?;
-        let font = Font::new(
-            &cfg.font,
-            cfg.font_size,
-            screen.dpi,
-            cfg.font_bold,
-            cfg.font_italic,
-        )?;
+        let font = Font::new(&cfg.font, cfg.font_size, screen.dpi, false)?;
         let mut style = Appearance {
             family: cfg.font.clone(),
             points: cfg.font_size,
-            bold: cfg.font_bold,
-            italic: cfg.font_italic,
             font,
             theme: cfg.theme.clone(),
             colors: cfg.colors,
@@ -603,7 +599,7 @@ unsafe extern "system" fn window_proc(
                 WM_DPICHANGED => {
                     let dpi = (wp & 0xffff) as i32;
                     let old = if let Ok(mut s) = state.try_borrow_mut() {
-                        Font::new(&s.family, s.points, dpi, s.bold, s.italic)
+                        Font::new(&s.family, s.points, dpi, false)
                             .ok()
                             .map(|font| std::mem::replace(&mut s.font, font))
                     } else {
@@ -945,6 +941,44 @@ mod tests {
             "trans=50",
         ] {
             assert!(parse(invalid, &cfg).is_err(), "{invalid:?}");
+        }
+    }
+    #[test]
+    fn trailing_whitespace_is_stripped_before_validating_any_command() {
+        let cfg = crate::test_support::cfg();
+        let suffixes = [
+            " ",
+            "\t",
+            "\n",
+            "\r\n",
+            "\u{3000}",
+            "\u{00A0}",
+            "\u{200B}",
+            "\u{FEFF}",
+            " \t\u{3000}\r\n\u{00A0}\u{200B}",
+        ];
+        for suffix in suffixes {
+            assert!(
+                matches!(parse(&format!("1/4{suffix}"), &cfg), Ok(Command::Action(a)) if a == "1/4"),
+                "preset {suffix:?}"
+            );
+            assert!(
+                matches!(parse(&format!("pin{suffix}"), &cfg), Ok(Command::Action(a)) if a == "top"),
+                "action {suffix:?}"
+            );
+            assert!(
+                matches!(parse(&format!("G{suffix}"), &cfg), Ok(Command::Action(a)) if a == "center"),
+                "shortcut {suffix:?}"
+            );
+            assert!(
+                matches!(parse(&format!("0|0|50sw|50sh{suffix}"), &cfg), Ok(Command::Layout(_))),
+                "layout {suffix:?}"
+            );
+            assert!(
+                matches!(parse(&format!("opacity 80{suffix}"), &cfg), Ok(Command::Opacity(80))),
+                "opacity {suffix:?}"
+            );
+            assert!(parse(suffix, &cfg).is_err(), "whitespace-only {suffix:?}");
         }
     }
     #[test]

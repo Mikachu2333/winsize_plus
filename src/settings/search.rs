@@ -399,16 +399,6 @@ fn aliases(_: usize, section: &str, key: &str) -> &'static [&'static str] {
             "typeface",
         ],
         (_, "font_size") => &["字号", "文字大小", "字体大小", "磅", "pt", "text size"],
-        (_, "font_fallbacks") => &[
-            "备用字体",
-            "后备字体",
-            "缺字",
-            "替代字体",
-            "字体回退",
-            "fallback",
-        ],
-        (_, "font_bold") => &["加粗", "粗体", "粗字", "字重", "bold", "weight"],
-        (_, "font_italic") => &["倾斜", "斜体", "斜字", "italic"],
         (_, "background") => &["底色", "背景色", "底板", "填充色", "background"],
         (_, "foreground") => &[
             "字色",
@@ -570,8 +560,6 @@ mod tests {
             ("厚度", 3, "outline", "width"),
             ("提权", 0, "general", "elevate"),
             ("开机自启", 0, "general", "autostart"),
-            ("后备字体", 0, "ui", "font_fallbacks"),
-            ("倾斜", 0, "ui", "font_italic"),
             ("配色模式", 1, "tip", "theme"),
             ("透光", 5, "horizontal", "color"),
             ("前进后退", 7, "mousecast", "swap_side_buttons"),
@@ -641,10 +629,6 @@ mod tests {
         doc["topmost_marker"]["position"] = toml_edit::value("bottom-right");
         doc["topmost_marker"]["size"] = toml_edit::value(32);
         doc["ui"]["font"] = toml_edit::value("A Test Font");
-        doc["ui"]["font_fallbacks"] = toml_edit::value(toml_edit::Array::from_iter([
-            "Another Font",
-            "Fallback Font",
-        ]));
         doc["keys"]["Q"] = toml_edit::value("quit");
         doc["keys"]["T"] = toml_edit::value("1/9");
         let index = Index::build(&doc).unwrap();
@@ -660,7 +644,6 @@ mod tests {
         ));
         assert!(matches(&index, "32", 0, "topmost_marker", "size"));
         assert!(matches(&index, "A Test Font", 0, "ui", "font"));
-        assert!(matches(&index, "Fallback Font", 0, "ui", "font_fallbacks"));
         assert!(matches(&index, "退出", 4, "keys", "Q"));
     }
     #[test]

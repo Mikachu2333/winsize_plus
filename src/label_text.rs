@@ -69,28 +69,12 @@ fn with_renderer<T>(draw: impl FnOnce(&mut Renderer) -> Result<T, String>) -> Re
 struct Style {
     families: Vec<String>,
     points: i32,
-    bold: bool,
-    italic: bool,
 }
 impl Style {
     fn new(cfg: &Config, dpi: i32) -> Self {
-        Self::fonts(
-            &cfg.font,
-            &cfg.font_fallbacks,
-            cfg.font_size,
-            cfg.font_bold,
-            cfg.font_italic,
-            dpi,
-        )
+        Self::fonts(&cfg.font, cfg.font_size, dpi)
     }
-    fn fonts(
-        font: &str,
-        fallbacks: &[String],
-        points: i32,
-        bold: bool,
-        italic: bool,
-        dpi: i32,
-    ) -> Self {
+    fn fonts(font: &str, points: i32, dpi: i32) -> Self {
         let face = fonts::system_face(dpi);
         let length = face
             .lfFaceName
@@ -99,10 +83,7 @@ impl Style {
             .unwrap_or(32);
         let system = String::from_utf16_lossy(&face.lfFaceName[..length]);
         let mut families = Vec::<String>::new();
-        for family in std::iter::once(font)
-            .chain(fallbacks.iter().take(3).map(String::as_str))
-            .chain(std::iter::once("SystemFont"))
-        {
+        for family in [font, "SystemFont"] {
             let family = if family.eq_ignore_ascii_case("SystemFont") {
                 &system
             } else {
@@ -112,12 +93,7 @@ impl Style {
                 families.push(family.to_owned());
             }
         }
-        Self {
-            families,
-            points,
-            bold,
-            italic,
-        }
+        Self { families, points }
     }
 }
 
@@ -156,16 +132,8 @@ impl Renderer {
                 let format = self.write.CreateTextFormat(
                     PCWSTR(family.as_ptr()),
                     None,
-                    if style.bold {
-                        DWRITE_FONT_WEIGHT_BOLD
-                    } else {
-                        DWRITE_FONT_WEIGHT_NORMAL
-                    },
-                    if style.italic {
-                        DWRITE_FONT_STYLE_ITALIC
-                    } else {
-                        DWRITE_FONT_STYLE_NORMAL
-                    },
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     style.points as f32 * 96.0 / 72.0,
                     PCWSTR(locale.as_ptr()),
@@ -407,7 +375,7 @@ pub fn annotation(
             width,
             dpi,
             cfg.foreground,
-            Style::fonts(&cfg.font, &[], cfg.font_size, false, false, dpi),
+            Style::fonts(&cfg.font, cfg.font_size, dpi),
         )
     })
 }
@@ -522,59 +490,38 @@ mod tests {
     fn transparent_glyphs_have_smooth_alpha_and_unclipped_overhangs() {
         let mut cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
         cfg.font = "Arial".into();
-        cfg.font_fallbacks = vec!["Microsoft YaHei UI".into(), "Segoe UI Emoji".into()];
         for dpi in [96, 120, 144, 192] {
-            for italic in [false, true] {
-                cfg.font_italic = italic;
-                let image = render(
-                    "Center 中心区域 Aa 0123\n🙂 e\u{301}",
-                    400,
-                    dpi,
-                    0xbd6c0f,
-                    &cfg,
-                )
-                .unwrap();
-                validate(&image);
-                assert!(
-                    pixels(&image).contains(&0xff0f6cbd),
-                    "COLORREF channel order changed"
-                );
-                let wrapped = render("LeftBottom 左下角", 40, dpi, 0xffffff, &cfg).unwrap();
-                validate(&wrapped);
-                assert!(wrapped.height > image.height);
-            }
+            let image = render(
+                "Center 中心区域 Aa 0123\n🙂 e\u{301}",
+                400,
+                dpi,
+                0xbd6c0f,
+                &cfg,
+            )
+            .unwrap();
+            validate(&image);
+            assert!(
+                pixels(&image).contains(&0xff0f6cbd),
+                "COLORREF channel order changed"
+            );
+            let wrapped = render("LeftBottom 左下角", 40, dpi, 0xffffff, &cfg).unwrap();
+            validate(&wrapped);
+            assert!(wrapped.height > image.height);
         }
         let image = render("", 1, 96, 0, &cfg).unwrap();
         assert!(pixels(&image).iter().all(|pixel| *pixel == 0));
     }
     #[test]
-    fn configured_fallback_order_changes_cjk_glyphs() {
-        let installed = fonts::families();
-        let families = ["Microsoft YaHei UI", "SimSun"];
-        if !families
-            .iter()
-            .all(|family| installed.iter().any(|name| name == family))
-        {
-            return; // These optional Windows language-pack fonts are needed for this comparison.
-        }
+    fn missing_custom_font_falls_back_to_system_font() {
         let mut cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
-        cfg.font = "Arial".into();
-        cfg.font_fallbacks = families.iter().map(|name| (*name).into()).collect();
-        let first = render("中心区域", 500, 96, 0xffffff, &cfg).unwrap();
-        cfg.font_fallbacks.reverse();
-        let second = render("中心区域", 500, 96, 0xffffff, &cfg).unwrap();
-        assert_ne!(
-            pixels(&first),
-            pixels(&second),
-            "Configured font order was ignored"
-        );
-        cfg.font_fallbacks
-            .insert(0, "WinSizeP nonexistent font".into());
+        cfg.font = "SystemFont".into();
+        let system = render("中心区域", 500, 96, 0xffffff, &cfg).unwrap();
+        cfg.font = "WinSizeP nonexistent font".into();
         let missing = render("中心区域", 500, 96, 0xffffff, &cfg).unwrap();
         assert_eq!(
-            pixels(&second),
+            pixels(&system),
             pixels(&missing),
-            "Missing font blocked the next fallback"
+            "Missing font did not fall back to the default system font"
         );
     }
     #[test]
@@ -584,9 +531,8 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let mut cfg = Config::parse(&crate::config::help().parse().unwrap()).unwrap();
         for dpi in [96, 120, 144, 192] {
-            for (points, italic) in [(12, false), (14, false), (12, true)] {
+            for points in [12, 14] {
                 cfg.font_size = points;
-                cfg.font_italic = italic;
                 let image = render("Center 中心区域 Aa 0123", 1000, dpi, 0, &cfg).unwrap();
                 validate(&image);
                 let mut bytes = vec![0u8; 54];
@@ -601,11 +547,7 @@ mod tests {
                 for pixel in pixels(&image) {
                     bytes.extend_from_slice(&pixel.to_le_bytes());
                 }
-                std::fs::write(
-                    folder.join(format!("dwrite-{dpi}-{points}-{italic}.bmp")),
-                    bytes,
-                )
-                .unwrap();
+                std::fs::write(folder.join(format!("dwrite-{dpi}-{points}.bmp")), bytes).unwrap();
             }
         }
     }

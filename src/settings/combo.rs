@@ -605,7 +605,7 @@ mod tests {
             );
             attach(combo, true);
             for dpi in [96, 144, 192] {
-                let font = crate::fonts::Font::new("SystemFont", 12, dpi, false, false).unwrap();
+                let font = crate::fonts::Font::new("SystemFont", 12, dpi, false).unwrap();
                 send(combo, WM_SETFONT, font.0 as usize, 1);
                 send(
                     combo,

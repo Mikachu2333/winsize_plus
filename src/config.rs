@@ -93,9 +93,6 @@ pub struct Config {
     pub colors: [u32; 4],
     pub font: String,
     pub font_size: i32,
-    pub font_fallbacks: Vec<String>,
-    pub font_bold: bool,
-    pub font_italic: bool,
     pub time_format: String,
     pub outline: Line,
     pub outline_dark: u32,
@@ -851,23 +848,6 @@ impl Config {
             }
         }
         let language = choice("general", "language", &["auto", "zh-CN", "en"])?;
-        let fallbacks = |section| -> Result<Vec<String>, String> {
-            let items = field(section, "font_fallbacks")?
-                .as_array()
-                .ok_or_else(|| format!("{section}.font_fallbacks"))?;
-            if items.len() > 3 {
-                return Err(format!("{section}.font_fallbacks: at most three fonts"));
-            }
-            items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .filter(|v| !v.is_empty() && !v.starts_with('@'))
-                        .map(str::to_owned)
-                        .ok_or_else(|| format!("{section}.font_fallbacks"))
-                })
-                .collect()
-        };
         let font = |section| -> Result<String, String> {
             let name = text(section, "font")?;
             if name.is_empty() || name.starts_with('@') {
@@ -1001,9 +981,6 @@ impl Config {
             ],
             font: font("ui")?,
             font_size: number("ui", "font_size", 6, 128)? as i32,
-            font_fallbacks: fallbacks("ui")?,
-            font_bold: boolean("ui", "font_bold")?,
-            font_italic: boolean("ui", "font_italic")?,
             time_format: text("tip", "time_format")?.into(),
             outline: Line {
                 width: number("outline", "width", 1, 16)? as i32,
@@ -1410,6 +1387,11 @@ fn migrate(doc: &mut DocumentMut) -> Result<(), String> {
             "gesture_button",
             "auto_save",
         ] {
+            table.remove(key);
+        }
+    }
+    if let Some(table) = doc.get_mut("ui").and_then(Item::as_table_mut) {
+        for key in ["font_fallbacks", "font_bold", "font_italic"] {
             table.remove(key);
         }
     }
@@ -2045,6 +2027,29 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.key.as_str(), "show" | "window_format"))
         );
+    }
+    #[test]
+    fn legacy_font_fallback_and_style_options_are_migrated_away() {
+        let mut doc = help().parse::<DocumentMut>().unwrap();
+        doc["ui"]["font"] = value("Arial");
+        doc["ui"]["font_size"] = value(16);
+        doc["ui"]["font_fallbacks"] =
+            value(toml_edit::Array::from_iter(["Microsoft YaHei UI", "SimSun"]));
+        doc["ui"]["font_bold"] = value(true);
+        doc["ui"]["font_italic"] = value(true);
+        migrate(&mut doc).unwrap();
+        let cfg = recover(&mut doc).unwrap();
+        assert_eq!(cfg.font, "Arial");
+        assert_eq!(cfg.font_size, 16);
+        for key in ["font_fallbacks", "font_bold", "font_italic"] {
+            assert!(doc["ui"].get(key).is_none(), "{key} was not removed");
+        }
+        let ui_fields: Vec<_> = crate::settings::schema::fields(0, 0, &cfg, &doc)
+            .into_iter()
+            .filter(|f| f.section == "ui")
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(ui_fields, ["font", "font_size"]);
     }
     #[test]
     fn thirds_use_33_34_33_and_migrate_only_unchanged_equal_thirds() {

@@ -458,7 +458,7 @@ impl Markers {
                 font: cfg
                     .topmost_marker
                     .enabled
-                    .then(|| Font::new("SystemFont", cfg.topmost_marker.size / 2, 96, true, false))
+                    .then(|| Font::new("SystemFont", cfg.topmost_marker.size / 2, 96, true))
                     .transpose()?,
                 window: Some(window),
                 letter: letter(cfg),
@@ -535,7 +535,7 @@ impl Markers {
             let font = cfg
                 .topmost_marker
                 .enabled
-                .then(|| Font::new("SystemFont", cfg.topmost_marker.size / 2, 96, true, false))
+                .then(|| Font::new("SystemFont", cfg.topmost_marker.size / 2, 96, true))
                 .transpose()?;
             self.badges.clear();
             self.font = font;

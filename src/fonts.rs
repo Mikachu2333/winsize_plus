@@ -39,13 +39,7 @@ pub fn system_face(dpi: i32) -> LOGFONTW {
 }
 
 impl Font {
-    pub fn new(
-        family: &str,
-        points: i32,
-        dpi: i32,
-        bold: bool,
-        italic: bool,
-    ) -> Result<Self, String> {
+    pub fn new(family: &str, points: i32, dpi: i32, bold: bool) -> Result<Self, String> {
         let quality = CLEARTYPE_QUALITY;
         let mut face = system_face(dpi);
         if !family.eq_ignore_ascii_case("SystemFont") {
@@ -62,7 +56,7 @@ impl Font {
         } else {
             FW_NORMAL as i32
         };
-        face.lfItalic = u8::from(italic);
+        face.lfItalic = 0;
         face.lfQuality = quality;
         let handle = unsafe { CreateFontIndirectW(&face) };
         if handle.is_null() {
@@ -157,20 +151,10 @@ pub fn families() -> Vec<String> {
 
 pub struct Fonts(Vec<Font>);
 impl Fonts {
-    pub fn opaque(
-        primary: &str,
-        fallbacks: &[String],
-        size: i32,
-        dpi: i32,
-        bold: bool,
-        italic: bool,
-    ) -> Result<Self, String> {
+    pub fn opaque(primary: &str, size: i32, dpi: i32) -> Result<Self, String> {
         let mut fonts = Vec::new();
         let mut families = Vec::<&str>::new();
-        for name in std::iter::once(primary)
-            .chain(fallbacks.iter().take(3).map(String::as_str))
-            .chain(std::iter::once("SystemFont"))
-        {
+        for name in [primary, "SystemFont"] {
             if families
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(name))
@@ -178,7 +162,7 @@ impl Fonts {
                 continue;
             }
             families.push(name);
-            fonts.push(Font::new(name, size, dpi, bold, italic)?);
+            fonts.push(Font::new(name, size, dpi, false)?);
         }
         Ok(Self(fonts))
     }
@@ -591,12 +575,7 @@ mod tests {
     use super::*;
 
     fn layout(text: &str, width: i32, dpi: i32) -> TextLayout {
-        TextLayout::new(
-            text,
-            Fonts::opaque("SystemFont", &[], 12, dpi, false, false).unwrap(),
-            width,
-        )
-        .unwrap()
+        TextLayout::new(text, Fonts::opaque("SystemFont", 12, dpi).unwrap(), width).unwrap()
     }
 
     fn stops(line: &Line) -> Vec<i32> {

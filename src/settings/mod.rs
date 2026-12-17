@@ -27,7 +27,7 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
-use toml_edit::{DocumentMut, Item, Value, value};
+use toml_edit::{DocumentMut, Item, value};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -48,7 +48,6 @@ const PANE: *const u16 = w!("WinSizeP.Settings.Pane");
 const BASE: i32 = 2000;
 const STRIDE: i32 = 16;
 const SCROLL: u32 = WM_APP + 80;
-const DROP_FONT: u32 = WM_APP + 81;
 const RESIZE: u32 = WM_APP + 82;
 const HOVER: u32 = WM_APP + 83;
 const EDIT_LAYOUT: u32 = WM_APP + 84;
@@ -528,10 +527,7 @@ fn measured(text: &str, font: &Font, width: i32) -> i32 {
 }
 impl Editor {
     fn apply_config(&mut self, cfg: Config) -> Result<(), String> {
-        let font_changed = self.cfg.font != cfg.font
-            || self.cfg.font_size != cfg.font_size
-            || self.cfg.font_bold != cfg.font_bold
-            || self.cfg.font_italic != cfg.font_italic;
+        let font_changed = self.cfg.font != cfg.font || self.cfg.font_size != cfg.font_size;
         if self.cfg != cfg {
             self.search.stale = true;
             if unsafe { GetFocus() } == self.search.edit && !self.search.query.is_empty() {
@@ -1692,75 +1688,6 @@ impl Editor {
                     )?;
                 }
             }
-            Kind::Fallbacks => {
-                self.control(
-                    &mut row,
-                    index,
-                    0,
-                    "LISTBOX",
-                    "",
-                    LBS_NOTIFY as u32
-                        | LBS_OWNERDRAWFIXED as u32
-                        | LBS_NOINTEGRALHEIGHT as u32
-                        | LBS_HASSTRINGS as u32
-                        | WS_BORDER
-                        | WS_VSCROLL
-                        | WS_TABSTOP,
-                )?;
-                if let Some(fonts) = item.and_then(Item::as_array) {
-                    for family in fonts.iter().filter_map(Value::as_str) {
-                        send(row.c(0), LB_ADDSTRING, 0, wide(family).as_ptr() as isize);
-                    }
-                }
-                row.options = self
-                    .families
-                    .iter()
-                    .map(|n| {
-                        (
-                            n.clone(),
-                            schema::option(&self.cfg, schema::ChoiceContext::Font, n),
-                        )
-                    })
-                    .collect();
-                self.control(
-                    &mut row,
-                    index,
-                    3,
-                    "COMBOBOX",
-                    "",
-                    WS_VSCROLL | WS_TABSTOP,
-                )?;
-                populate(
-                    row.c(3),
-                    &row.options,
-                    "SystemFont",
-                    self.font.height() + self.s(14),
-                );
-                unsafe {
-                    SetPropW(row.c(3), w!("FontPicker"), 1usize as HANDLE);
-                }
-                for (slot, en, zh) in [
-                    (4, "Add", "添加"),
-                    (5, "Remove", "删除"),
-                    (6, "Up", "上移"),
-                    (7, "Down", "下移"),
-                ] {
-                    self.control(
-                        &mut row,
-                        index,
-                        slot,
-                        "BUTTON",
-                        self.cfg.tr(en, zh),
-                        BS_PUSHBUTTON as u32 | WS_TABSTOP,
-                    )?;
-                }
-                send(
-                    row.c(0),
-                    LB_SETITEMHEIGHT,
-                    0,
-                    (self.font.height() + self.s(8)) as isize,
-                );
-            }
             Kind::Add | Kind::OpenConfig => self.control(
                 &mut row,
                 index,
@@ -2160,45 +2087,6 @@ impl Editor {
                         );
                     }
                     y += channels.count().div_ceil(columns) as i32 * (h + gap) - gap;
-                }
-                Kind::Fallbacks => {
-                    let list_width = (combo_width * 2).min(width);
-                    place(row.c(0), padding, y - self.scroll[1], list_width, h * 3);
-                    send(
-                        row.c(0),
-                        LB_SETITEMHEIGHT,
-                        0,
-                        (self.font.height() + self.s(8)) as isize,
-                    );
-                    y += h * 3 + gap;
-                    place(row.c(3), padding, y - self.scroll[1], font_width, h * 10);
-                    send(
-                        row.c(3),
-                        CB_SETITEMHEIGHT,
-                        usize::MAX,
-                        (h - self.s(4)) as isize,
-                    );
-                    send(row.c(3), CB_SETDROPPEDWIDTH, font_width as usize, 0);
-                    let add_x = if font_width + gap + button_width <= width {
-                        padding + font_width + gap
-                    } else {
-                        y += h + gap;
-                        padding
-                    };
-                    place(row.c(4), add_x, y - self.scroll[1], button_width, h);
-                    y += h + gap;
-                    let columns = ((width + gap) / (button_width + gap)).clamp(1, 3);
-                    for slot in 5..=7 {
-                        let index = slot as i32 - 5;
-                        place(
-                            row.c(slot),
-                            padding + (index % columns) * (button_width + gap),
-                            y + (index / columns) * (h + gap) - self.scroll[1],
-                            button_width,
-                            h,
-                        );
-                    }
-                    y += ((3 + columns - 1) / columns) * (h + gap) - gap;
                 }
                 Kind::Note => {}
                 Kind::Number => {
@@ -3009,18 +2897,6 @@ impl Editor {
                         send(row.c(0), CB_SETCURSEL, i, 0);
                     }
                 }
-                Kind::Fallbacks => {
-                    let selected = send(row.c(0), LB_GETCURSEL, 0, 0);
-                    send(row.c(0), LB_RESETCONTENT, 0, 0);
-                    if let Some(array) = item.and_then(Item::as_array) {
-                        for name in array.iter().filter_map(Value::as_str) {
-                            send(row.c(0), LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
-                        }
-                    }
-                    if selected >= 0 {
-                        send(row.c(0), LB_SETCURSEL, selected as usize, 0);
-                    }
-                }
                 Kind::Color(channels) => {
                     if let Some(text) = item.and_then(Item::as_str) {
                         set_text(row.c(0), text);
@@ -3250,84 +3126,6 @@ impl Editor {
             }
         }
         self.commit_document(draft)
-    }
-    fn font_list(&mut self, index: usize, action: usize) -> Result<(), String> {
-        let row = self.rows.get(index).ok_or("font_fallbacks")?;
-        let section = row.field.section.clone();
-        let key = row.field.key.clone();
-        let selected = send(row.c(0), LB_GETCURSEL, 0, 0);
-        let picked = Self::selected_value(row, 3);
-        self.save()?;
-        let mut draft = self.doc.clone();
-        let array = draft
-            .get_mut(&section)
-            .and_then(|table| table.get_mut(&key))
-            .and_then(Item::as_array_mut)
-            .ok_or("font_fallbacks")?;
-        let mut next_selection = None;
-        if action == 4 {
-            if array.len() >= 3 {
-                return Err(self
-                    .cfg
-                    .tr("At most three fallback fonts", "最多添加三个回退字体")
-                    .into());
-            }
-            if !array.iter().any(|font| font.as_str() == Some(picked.as_str())) {
-                array.push(picked);
-                next_selection = Some(array.len() - 1);
-            }
-        } else if selected >= 0 && (selected as usize) < array.len() {
-            let selected = selected as usize;
-            if action == 5 {
-                array.remove(selected);
-                if !array.is_empty() {
-                    next_selection = Some(selected.min(array.len() - 1));
-                }
-            } else if action == 6 && selected > 0 {
-                let font = array.remove(selected);
-                array.insert(selected - 1, font);
-                next_selection = Some(selected - 1);
-            } else if action == 7 && selected + 1 < array.len() {
-                let font = array.remove(selected);
-                array.insert(selected + 1, font);
-                next_selection = Some(selected + 1);
-            }
-        }
-        self.commit_document(draft)?;
-        if let Some(pos) = next_selection
-            && let Some(row) = self
-                .rows
-                .iter()
-                .find(|r| r.field.section == section && r.field.key == key)
-        {
-            send(row.c(0), LB_SETCURSEL, pos, 0);
-        }
-        Ok(())
-    }
-    fn reorder_font(&mut self, index: usize, from: usize, to: usize) -> Result<(), String> {
-        let row = self.rows.get(index).ok_or("Font list")?;
-        let section = row.field.section.clone();
-        let key = row.field.key.clone();
-        self.save()?;
-        let mut draft = self.doc.clone();
-        let array = draft
-            .get_mut(&section)
-            .and_then(|table| table.get_mut(&key))
-            .and_then(Item::as_array_mut)
-            .ok_or("Font list")?;
-        if from < array.len() && to < array.len() && from != to {
-            let font = array.remove(from);
-            array.insert(to, font);
-            self.commit_document(draft)?;
-            if let Some(row) = self
-                .rows
-                .iter()
-                .find(|r| r.field.section == section && r.field.key == key)
-            {
-                send(row.c(0), LB_SETCURSEL, to, 0);
-            }
-        }
-        Ok(())
     }
     fn color_dialog(&mut self, index: usize) -> Result<(), String> {
         let row = &self.rows[index];
@@ -3567,10 +3365,6 @@ impl Editor {
                 }
                 return self.render();
             }
-            Kind::Fallbacks if (4..=7).contains(&slot) && event == BN_CLICKED => {
-                return self.font_list(index, slot);
-            }
-            Kind::Fallbacks => return Ok(()),
             Kind::Color(_) if slot == 0 && event == BN_CLICKED => return self.color_dialog(index),
             Kind::Note => return Ok(()),
             _ => {}
@@ -3633,10 +3427,8 @@ impl Editor {
             self.update_enabled_controls();
             match self.collect().and_then(|draft| Config::parse(&draft)) {
                 Ok(cfg) => {
-                    let font_changed = self.cfg.font != cfg.font
-                        || self.cfg.font_size != cfg.font_size
-                        || self.cfg.font_bold != cfg.font_bold
-                        || self.cfg.font_italic != cfg.font_italic;
+                    let font_changed =
+                        self.cfg.font != cfg.font || self.cfg.font_size != cfg.font_size;
                     // A font change already re-rendered the preview inside refresh_display.
                     self.apply_config(cfg)?;
                     if !font_changed && self.tab != 0 && self.tab != 4 {
@@ -3659,19 +3451,12 @@ impl Editor {
         self.dpi = unsafe { GetDpiForWindow(self.window.0) }.max(96) as i32;
         // Keep pending (even temporarily invalid) edits in their controls.
         // Old fonts remain alive until every control has its replacement.
-        let font = Font::new(
-            &self.cfg.font,
-            self.cfg.font_size,
-            self.dpi,
-            self.cfg.font_bold,
-            self.cfg.font_italic,
-        )?;
+        let font = Font::new(&self.cfg.font, self.cfg.font_size, self.dpi, false)?;
         let hint = Font::new(
             &self.cfg.font,
             (self.cfg.font_size * 3 / 4).max(6),
             self.dpi,
             false,
-            self.cfg.font_italic,
         )?;
         let _old_font = std::mem::replace(&mut self.font, font);
         let _old_hint = std::mem::replace(&mut self.hint_font, hint);
@@ -4269,7 +4054,6 @@ unsafe extern "system" fn control_proc(
                     w!("SelectedTab"),
                     w!("Separator"),
                     w!("FontPicker"),
-                    w!("DragIndex"),
                     w!("SettingsTheme"),
                     w!("WheelRemain"),
                     w!("SizeCount"),
@@ -4599,33 +4383,6 @@ unsafe extern "system" fn control_proc(
             }
             PostMessageW(root as HWND, WM_MOUSEWHEEL, wp, lp);
             return 0;
-        }
-        if id != SEARCH_RESULTS
-            && class.eq_ignore_ascii_case("listbox")
-            && GetPropW(hwnd, w!("OwnerCombo")).is_null()
-        {
-            if message == WM_LBUTTONDOWN {
-                let item = send(hwnd, LB_ITEMFROMPOINT, 0, lp);
-                if item >> 16 == 0 {
-                    SetPropW(hwnd, w!("DragIndex"), (item + 1) as HANDLE);
-                    SetCapture(hwnd);
-                }
-            } else if message == WM_LBUTTONUP {
-                let from = RemovePropW(hwnd, w!("DragIndex")) as usize;
-                ReleaseCapture();
-                let to = send(hwnd, LB_ITEMFROMPOINT, 0, lp);
-                if from > 0 && to >> 16 == 0 && (from - 1) != (to as usize) {
-                    let row = (GetDlgCtrlID(hwnd) - BASE) / STRIDE;
-                    PostMessageW(
-                        root as HWND,
-                        DROP_FONT,
-                        row as usize,
-                        ((from - 1) | ((to as usize) << 16)) as isize,
-                    );
-                }
-            } else if message == WM_CAPTURECHANGED {
-                RemovePropW(hwnd, w!("DragIndex"));
-            }
         }
         DefSubclassProc(hwnd, message, wp, lp)
     }
@@ -4984,10 +4741,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             });
             0
         }
-        DROP_FONT => {
-            with_editor(|e| e.reorder_font(wp, lp as usize & 0xffff, (lp as usize >> 16) & 0xffff));
-            0
-        }
         WM_DRAWITEM => {
             if lp == 0 {
                 return 0;
@@ -5273,20 +5026,8 @@ pub fn run(path: &Path) -> Result<(), String> {
             }
             crate::settings::theme::apply(*pane);
         }
-        let ui_font = Font::new(
-            &cfg.font,
-            cfg.font_size,
-            dpi,
-            cfg.font_bold,
-            cfg.font_italic,
-        )?;
-        let ui_hint = Font::new(
-            &cfg.font,
-            (cfg.font_size * 3 / 4).max(6),
-            dpi,
-            false,
-            cfg.font_italic,
-        )?;
+        let ui_font = Font::new(&cfg.font, cfg.font_size, dpi, false)?;
+        let ui_hint = Font::new(&cfg.font, (cfg.font_size * 3 / 4).max(6), dpi, false)?;
         let mut editor = Editor {
             search: Search::default(),
             cast: crate::cast::Visuals::new(),
@@ -5735,7 +5476,6 @@ mod tests {
         send(hwnd, WM_MOUSEWHEEL, (120usize) << 16, point as isize);
         assert_eq!(send(list, LB_GETTOPINDEX, 0, 0), top);
         send(list, WM_LBUTTONDOWN, 1, (10 << 16) | 10);
-        assert!(unsafe { GetPropW(list, w!("DragIndex")) }.is_null());
         send(list, WM_LBUTTONUP, 0, (10 << 16) | 10);
         crate::test_support::pump();
         set_text(edit, "不存在的设置关键词");
@@ -5966,8 +5706,8 @@ mod tests {
             scroll: [0; 2],
             extent: [0; 2],
             dpi: 96,
-            font: Font::new("SystemFont", 12, 96, false, false).unwrap(),
-            hint_font: Font::new("SystemFont", 9, 96, false, false).unwrap(),
+            font: Font::new("SystemFont", 12, 96, false).unwrap(),
+            hint_font: Font::new("SystemFont", 9, 96, false).unwrap(),
             families: Vec::new(),
             live: true,
             selected: None,
@@ -7494,10 +7234,6 @@ mod tests {
         let path = folder.join("config.toml");
         let mut doc = config::help().parse::<DocumentMut>().unwrap();
         doc["general"]["language"] = value("zh-CN");
-        let mut fallbacks = toml_edit::Array::new();
-        fallbacks.push("Noto Color Emoji");
-        fallbacks.push("Microsoft YaHei UI");
-        doc["ui"]["font_fallbacks"] = value(fallbacks);
         let overflow_name = "这是一个用于验证下拉框溢出提示的超长分区名称".repeat(4);
         doc["presets"][&overflow_name] = value("0|0|50sw|50sh");
         std::fs::write(&path, doc.to_string()).unwrap();

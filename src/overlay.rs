@@ -542,13 +542,7 @@ impl Overlay {
     }
     pub(crate) fn command_surface(&mut self, cfg: &Config) -> Result<HWND, String> {
         let screen = desktop::screen(desktop::cursor()?, 0)?;
-        let font = Font::new(
-            &cfg.font,
-            cfg.font_size,
-            screen.dpi,
-            cfg.font_bold,
-            cfg.font_italic,
-        )?;
+        let font = Font::new(&cfg.font, cfg.font_size, screen.dpi, false)?;
         self.tip_on(" ", cfg, screen.clone())?;
         let setup = (|| -> Result<HWND, String> {
             let width = scale(680, screen.dpi).min(screen.work.width);
@@ -588,14 +582,7 @@ impl Overlay {
         let mut bottom = scale(6, dpi) + border;
         let radius = scale(12, dpi);
         let make_layout = |width| {
-            let fonts = Fonts::opaque(
-                &cfg.font,
-                &cfg.font_fallbacks,
-                cfg.font_size,
-                dpi,
-                cfg.font_bold,
-                cfg.font_italic,
-            )?;
+            let fonts = Fonts::opaque(&cfg.font, cfg.font_size, dpi)?;
             TextLayout::new(text, fonts, width)
         };
         let max_height = tip_height_limit(screen.work.height);
@@ -617,7 +604,7 @@ impl Overlay {
         let width = (text.width + 2 * horizontal + scrollbar).min(screen.work.width);
         let height = (text.height + top + bottom).min(max_height);
         let scroll_font = if scrollable {
-            let font = Font::new("SystemFont", 0, dpi, false, false)?;
+            let font = Font::new("SystemFont", 0, dpi, false)?;
             bottom += font.height() + scale(6, dpi);
             Some(font)
         } else {
@@ -1420,15 +1407,7 @@ mod multi_monitor_regressions {
         let actual = overlay.tip_content().layout.height;
         let expected = TextLayout::new(
             "Monitor change audit",
-            Fonts::opaque(
-                &cfg.font,
-                &cfg.font_fallbacks,
-                cfg.font_size,
-                destination.dpi,
-                cfg.font_bold,
-                cfg.font_italic,
-            )
-            .unwrap(),
+            Fonts::opaque(&cfg.font, cfg.font_size, destination.dpi).unwrap(),
             destination.work.width,
         )
         .unwrap()

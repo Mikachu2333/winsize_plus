@@ -370,11 +370,11 @@ pub fn reset_fonts() {
     FONTS.with_borrow_mut(HashMap::clear);
 }
 fn label_font(family: &str, label: &[u16], dpi: i32) -> Result<Font, String> {
-    let font = Font::new(family, 0, dpi, false, false)?;
+    let font = Font::new(family, 0, dpi, false)?;
     if font.supports_label(label) {
         Ok(font)
     } else {
-        Font::new("SystemFont", 0, dpi, false, false)
+        Font::new("SystemFont", 0, dpi, false)
     }
 }
 

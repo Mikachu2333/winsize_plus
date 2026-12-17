@@ -19,7 +19,6 @@ pub enum Kind {
     Text,
     Choice(Vec<(String, String)>),
     Font,
-    Fallbacks,
     Color(ColorChannels),
     Mapping,
     Add,
@@ -363,29 +362,11 @@ fn describe(section: &str, key: &str) -> (&'static str, &'static str, &'static s
             "Each item previews its font. SystemFont uses the system UI font.",
             "每项用对应字体显示；SystemFont 为系统默认 UI 字体。",
         ),
-        (_, "font_fallbacks") => (
-            "Fallback fonts",
-            "回退字体",
-            "Add up to three fonts. Drag to reorder; select an item to remove it.",
-            "最多三项；拖动可调整顺序，选中后可删除。",
-        ),
         (_, "font_size") => (
             "Font size (pt)",
             "字号（磅）",
             "The preview updates automatically.",
             "自动更新实际提示框或区域标签预览。",
-        ),
-        (_, "font_bold") => (
-            "Bold",
-            "粗体",
-            "Uses the selected font's bold style.",
-            "使用所选字体的粗体样式。",
-        ),
-        (_, "font_italic") => (
-            "Italic",
-            "斜体",
-            "Uses the selected font's italic style.",
-            "使用所选字体的斜体样式。",
         ),
         (_, "background") => (
             "Light background",
@@ -565,8 +546,6 @@ pub fn fields(tab: usize, axis: usize, cfg: &Config, doc: &DocumentMut) -> Vec<F
                 kind = Kind::Mapping;
             } else if key == "font" {
                 kind = Kind::Font;
-            } else if key == "font_fallbacks" {
-                kind = Kind::Fallbacks;
             } else if key.contains("color")
                 || matches!(
                     key,
@@ -702,13 +681,7 @@ fn field_order(section: &str) -> &'static [&'static str] {
             "dark_background",
             "dark_foreground",
         ],
-        "ui" => &[
-            "font",
-            "font_size",
-            "font_bold",
-            "font_italic",
-            "font_fallbacks",
-        ],
+        "ui" => &["font", "font_size"],
         "outline" => &["width", "color", "dark_color", "opacity", "fill_opacity"],
         "crosshair" => &["fps", "mode"],
         "horizontal" | "vertical" => &["width", "gap", "color", "opacity"],
@@ -741,7 +714,7 @@ pub fn group(field: &Field) -> (&str, u8) {
         _ => {}
     }
     let part = match field.key.as_str() {
-        "font" | "font_fallbacks" | "font_size" | "font_bold" | "font_italic" => 2,
+        "font" | "font_size" => 2,
         "color" | "dark_color" | "background" | "foreground" | "dark_background"
         | "dark_foreground" | "opacity" | "fill_opacity" | "theme" => 1,
         _ => 0,
